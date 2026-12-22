@@ -1,0 +1,11 @@
+# Local reference source code
+references/
+
+# Rust / Cargo build artifacts
+/target/
+
+# Simulation outputs
+/out/
+
+# macOS metadata
+.DS_Store
