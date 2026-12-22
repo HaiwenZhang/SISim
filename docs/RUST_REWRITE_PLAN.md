@@ -1,6 +1,6 @@
 # Rust SI 仿真引擎 — HSPICE 全网表语法兼容与探针电压输出
 
-**状态**　规划阶段，尚未实现或通过 HSPICE 实机验证。沿用 ngspice 47 的许可策略。
+**状态**　规划阶段，尚未实现或通过 HSPICE 实机验证。主体采用 Apache-2.0，移植自 ngspice 的代码保留原 BSD 类声明。
 
 **输入契约**　直接读取用户已有的 HSPICE 顶层网表及其引用的库、子电路、IBIS（.ibs）与 Touchstone（.sNp、.ts）等原始数据文件。激励、模型、分析、扫描及测量均在网表中定义。无需额外配置文件、专用指令或手动改写。CLI 只负责选取输入、执行后端和输出目录。
 
@@ -121,13 +121,13 @@ Cseg out ref 1p
 
 ## 2. 许可证与来源管理
 
-沿用参考源码 [ngspice 47 的许可策略](../references/ngspice-47/COPYING)。自主编写的 Rust 代码默认采用 **BSD-3-Clause**。移植或参考自 `references/ngspice-47` 的模块须逐文件核对特殊条款，并在本仓库随附所需许可声明与原版 COPYING 文本；语言转换本身不会消除原许可义务。
+本项目主体采用 **Apache License 2.0**（[LICENSE](../LICENSE)、[NOTICE](../NOTICE)）。移植或派生自 [ngspice 47](../references/ngspice-47/COPYING) 的文件，在 Apache-2.0 声明之外**增加并保留原 BSD 类版权与许可声明**，许可原文放在 `licenses/`，逐文件登记在 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)。语言转换本身不会消除原许可义务。
 
 | 来源 | 迁移动作 |
 | --- | --- |
-| 原版 Modified BSD 代码 | 保留原版权、条件和免责声明，二进制分发时随附所需声明 |
-| Sparse 1.3 | 宽松许可（Kundert/UC），可直接移植到自研 `sisim-linalg`，保留原版权声明并署名 |
-| KLU、AMD、BTF、COLAMD | ngspice 内为 LGPL-2.1。依据公开论文独立实现，ngspice 版本只作行为参考与数值对照，不逐行翻译，保持 BSD-3-Clause |
+| 原版 Modified BSD 代码 | 文件头同时保留原版权、BSD-3-Clause 条件与免责声明和 SISim 的 Apache-2.0 声明；二进制分发随附 `NOTICE` 与 `licenses/` |
+| Sparse 1.3 | 宽松许可（Kundert/UC），可直接移植到自研 `sisim-linalg`，文件头保留原版权声明并署名，另加 Apache-2.0 声明 |
+| KLU、AMD、BTF、COLAMD | ngspice 内为 LGPL-2.1。依据公开论文独立实现，ngspice 版本只作行为参考与数值对照，不逐行翻译，按 Apache-2.0 发布 |
 | numparam、Tcl 接口 | 分别核对各自许可，记录移植、链接或独立实现方案 |
 | OSDI、XSPICE | 分开登记 MPL 文件、公有领域部分及 GPL 的 table 模块，核对组合分发条件 |
 | 器件模型和测试数据 | 逐版本检查文件头，例如 [BSIM4 4.8.3](../references/ngspice-47/src/spicelib/devices/bsim4/b4ld.c) 声明 ECL-2.0，不能只依赖顶层清单 |
@@ -259,7 +259,7 @@ P4 优先从参考源码 [传输线示例](../references/ngspice-47/examples/Tra
 ## 6. 第一轮执行清单
 
 - [ ] 基于 `references/ngspice-47` 构建参考版 ngspice CLI（构建产物放在被忽略的目录），记录构建命令、版本、校验值和许可证来源。
-- [ ] 在仓库根目录初始化 Cargo workspace，默认 BSD-3-Clause，保持 `.gitignore` 忽略 `references/` 与构建产物，建立 `spice-si` 和首组 HSPICE 网表及版本化语法清单。
+- [ ] 在仓库根目录初始化 Cargo workspace，主体 Apache-2.0，保持 `.gitignore` 忽略 `references/` 与构建产物，建立 `spice-si` 和首组 HSPICE 网表及版本化语法清单。
 - [ ] 建立 B/S 卡与 .ibs、.s2p、.s4p、.ts 的正反例，核对测试文件再分发权限，登记版本与参考结果。
 - [ ] 验证 PRBS7 周期、PAT 直接码型和 .PAT 引用、循环与单次模式。每种激励生成 A、B 两份网表，检查两者仅有负载差异。
 - [ ] 运行参考版 ngspice 瞬态分析，保存三处波形，独立验证延迟、幅值和 RC 响应。

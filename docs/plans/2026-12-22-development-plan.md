@@ -37,7 +37,7 @@ flowchart LR
 | --- | --- | --- |
 | 建立 workspace | `Cargo.toml`、`rust-toolchain.toml` | edition 2024，统一 `[workspace.lints]`（`unsafe_code = "forbid"`、clippy pedantic 子集） |
 | 创建全部 crate 空壳 | `crates/*` | 按架构文档建 `lib.rs` 与模块占位，确保依赖方向正确 |
-| 许可文件 | `LICENSE`、`THIRD-PARTY-NOTICES.md` | BSD-3-Clause；登记 ngspice-47 作为参考来源 |
+| 许可文件 | `LICENSE`、`NOTICE`、`licenses/`、`THIRD-PARTY-NOTICES.md` | 主体 Apache-2.0（已就位）；workspace `license = "Apache-2.0"`，含移植代码的 crate 声明组合许可；CI 检查每个 `.rs` 文件有 SPDX 头 |
 | CI | `.github/workflows/ci.yml` | fmt、clippy `-D warnings`、test、`cargo deny`（许可+分层检查） |
 | 参考 ngspice 构建 | `xtask/src/ngspice.rs` | `cargo xtask ngspice-build`：在 `target/ngspice-47/` 外部构建，记录 configure 选项、版本与二进制校验值 |
 | 用例框架 | `sisim-testkit`、`cases/` | `case.toml` schema、用例发现、`cargo xtask regress` |
@@ -180,7 +180,7 @@ flowchart LR
 1. 新功能有单元测试；涉及网表语法的有 `cases/` 正例与反例。
 2. 更新 `compat/` 对应条目状态。
 3. `cargo fmt`、`clippy -D warnings`、全部测试通过；性能敏感改动附基准对比。
-4. 参考了 ngspice 源码的文件，在文件头注明参考来源并更新 `THIRD-PARTY-NOTICES.md`。移植自 Sparse 1.3 的文件保留 Kundert/UC 原版权声明；KLU 相关文件只引用论文与算法，不复制 LGPL 源码。
+4. 参考了 ngspice 源码的文件，在文件头注明参考来源并更新 `THIRD-PARTY-NOTICES.md`。移植自 ngspice（Modified BSD）或 Sparse 1.3 的文件按架构文档第 10 节的模板同时写 Apache-2.0 与原版权声明；KLU 相关文件只引用论文与算法，不复制 LGPL 源码。
 
 **分支与提交**　`main` 保持可用；功能分支 `feat/<crate>-<topic>`；提交信息用 Conventional Commits。
 
@@ -202,7 +202,7 @@ flowchart LR
 
 | 天 | 动作 |
 | --- | --- |
-| D1 | workspace、toolchain、lints、LICENSE、15 个 crate 空壳，确认 `cargo build` |
+| D1 | workspace、toolchain、lints、15 个 crate 空壳（许可文件已就位），确认 `cargo build` |
 | D2 | CI（fmt/clippy/test/deny），分层依赖检查脚本 |
 | D3–D4 | `xtask ngspice-build`：外部构建 references/ngspice-47，记录版本与校验值 |
 | D5 | 手写 `cases/stimulus/` 四份基准网表与 `case.toml` schema |

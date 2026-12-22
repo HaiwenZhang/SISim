@@ -34,7 +34,9 @@ flowchart LR
 SISim/
 ├── Cargo.toml                 # [workspace]，统一 edition/lints/依赖版本
 ├── rust-toolchain.toml        # 固定 stable 版本
-├── LICENSE                    # BSD-3-Clause
+├── LICENSE                    # Apache-2.0（主体）
+├── NOTICE                     # Apache NOTICE，列出 BSD 类派生部分
+├── licenses/                  # ngspice-BSD-3-Clause.txt、Sparse-1.3.txt 原文
 ├── THIRD-PARTY-NOTICES.md     # 参考/移植来源登记
 ├── crates/
 │   ├── sisim-linalg/          # 自研线性代数：Markowitz 稀疏 LU、KLU 式稀疏 LU、稠密 LU/QR/特征值
@@ -147,7 +149,7 @@ src/
 
 **许可处理**（依据 [ngspice COPYING](../../references/ngspice-47/COPYING)）
 - **Sparse 1.3**：宽松许可（Kundert / UC Berkeley，MIT 类，要求保留版权声明并署名）。可以直接移植数据结构与算法；`markowitz/` 各文件头保留原版权声明，并登记到 `THIRD-PARTY-NOTICES.md`。
-- **KLU / AMD / BTF / COLAMD**：ngspice 内的 SuiteSparse 3.7.0 为 **LGPL-2.1**。逐行翻译会使该模块成为 LGPL 衍生作品，而 Rust 默认静态链接，会把重新链接义务带到整个二进制。**已定方案（2026-12-22）**：依据公开论文独立实现（Davis & Palamadai Natarajan, *Algorithm 907: KLU*, ACM TOMS 2010；Gilbert & Peierls 1988；Amestoy, Davis & Duff, *AMD*, ACM TOMS 2004；Duff MC21 / Tarjan 1972）。ngspice 的 KLU 只用作行为参考和数值/性能对照，不逐行翻译、不复制注释或代码片段，`klu/` 保持 BSD-3-Clause。`klu/` 各文件头注明所依据的论文，代码评审时核查未逐行翻译 LGPL 源码。
+- **KLU / AMD / BTF / COLAMD**：ngspice 内的 SuiteSparse 3.7.0 为 **LGPL-2.1**。逐行翻译会使该模块成为 LGPL 衍生作品，而 Rust 默认静态链接，会把重新链接义务带到整个二进制。**已定方案（2026-12-22）**：依据公开论文独立实现（Davis & Palamadai Natarajan, *Algorithm 907: KLU*, ACM TOMS 2010；Gilbert & Peierls 1988；Amestoy, Davis & Duff, *AMD*, ACM TOMS 2004；Duff MC21 / Tarjan 1972）。ngspice 的 KLU 只用作行为参考和数值/性能对照，不逐行翻译、不复制注释或代码片段，`klu/` 按 Apache-2.0 发布。`klu/` 各文件头注明所依据的论文，代码评审时核查未逐行翻译 LGPL 源码。
 
 ### 5.1 `sisim-source` — 源文件与诊断
 
@@ -468,7 +470,7 @@ pub trait Element {
 
 | 用途 | 选型 | 许可 | 备注 |
 | --- | --- | --- | --- |
-| 稀疏/稠密线性代数、特征值、复数 | **自研 `sisim-linalg`** | BSD-3-Clause（Sparse 1.3 移植部分保留原声明） | 不引入任何第三方数值库 |
+| 稀疏/稠密线性代数、特征值、复数 | **自研 `sisim-linalg`** | Apache-2.0（Sparse 1.3 移植部分另保留原声明） | 不引入任何第三方数值库 |
 | 错误类型 | `thiserror` | MIT/Apache | 库内 |
 | CLI | `clap` | MIT/Apache | |
 | 配置/用例描述 | `serde` + `toml` | MIT/Apache | case.toml、compat 清单 |
@@ -482,5 +484,50 @@ pub trait Element {
 ## 9. 待确认决策
 
 1. **目标 HSPICE 版本**　默认 B-2008.09 手册起步；是否有更新版本手册或授权 HSPICE 可产出黄金数据？
-2. ~~**KLU 许可路线**~~　已定：依论文独立实现，保持 BSD-3-Clause（见第 5.0 节）。
+2. ~~**KLU 许可路线**~~　已定：依论文独立实现（见第 5.0 节）。项目许可已定为 Apache-2.0（见第 10 节）。
 3. **Crate 粒度**　当前 15 个 crate。若希望前期更轻，可先把 `sisim-expr` 并入 `sisim-netlist`、`sisim-testkit` 并入 `xtask`，接口稳定后再拆。
+
+## 10. 许可与文件头规范
+
+主体许可为 **Apache-2.0**。每个 `.rs` 文件以 SPDX 头开始，CI 检查缺失。
+
+**自研文件**
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The SISim Authors
+```
+
+**移植/派生自 ngspice Modified BSD 代码的文件**（例如参考 `tra/`、`dctran.c` 写出的实现）
+
+```rust
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// Copyright 2026 The SISim Authors (modifications, Apache-2.0)
+//
+// Derived from ngspice-47 src/spicelib/devices/tra/traload.c
+// Copyright 1985 - 2018, Regents of the University of California and others.
+// Licensed under the BSD-3-Clause license; see licenses/ngspice-BSD-3-Clause.txt
+```
+
+**移植自 Sparse 1.3 的文件**（`sisim-linalg/src/markowitz/*`）
+
+```rust
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Sparse-1.3
+// Copyright 2026 The SISim Authors (modifications, Apache-2.0)
+//
+// Derived from ngspice-47 src/maths/sparse/spfactor.c (Sparse 1.3)
+// Copyright (c) 1985,86,87,88,89,90 by Kenneth S. Kundert and the
+// University of California. See licenses/Sparse-1.3.txt
+```
+
+**依论文独立实现的 KLU 文件**（`sisim-linalg/src/klu/*`）只写自研头，另加一行 `// Algorithm: <论文引用>`，不出现 ngspice KLU 的代码或注释。
+
+**Crate 元数据**
+
+| Crate | `license` 字段 |
+| --- | --- |
+| 默认（workspace 继承） | `Apache-2.0` |
+| `sisim-linalg` | `Apache-2.0 AND LicenseRef-Sparse-1.3`（发布 crates.io 时配合 `license-file`） |
+| `sisim-engine` 等含 ngspice 派生文件的 crate | `Apache-2.0 AND BSD-3-Clause` |
+
+新增派生文件时同步更新 [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) 的“Derived files”表；二进制分发随附 `LICENSE`、`NOTICE` 和 `licenses/`。
