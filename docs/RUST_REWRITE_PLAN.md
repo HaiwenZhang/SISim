@@ -126,7 +126,9 @@ Cseg out ref 1p
 | 来源 | 迁移动作 |
 | --- | --- |
 | 原版 Modified BSD 代码 | 保留原版权、条件和免责声明，二进制分发时随附所需声明 |
-| Sparse、KLU、numparam、Tcl 接口 | 分别核对自定义宽松许可及各自 LGPL 版本，记录移植、链接或独立实现方案 |
+| Sparse 1.3 | 宽松许可（Kundert/UC），可直接移植到自研 `sisim-linalg`，保留原版权声明并署名 |
+| KLU、AMD、BTF、COLAMD | ngspice 内为 LGPL-2.1。依据公开论文独立实现，ngspice 版本只作行为参考与数值对照，不逐行翻译，保持 BSD-3-Clause |
+| numparam、Tcl 接口 | 分别核对各自许可，记录移植、链接或独立实现方案 |
 | OSDI、XSPICE | 分开登记 MPL 文件、公有领域部分及 GPL 的 table 模块，核对组合分发条件 |
 | 器件模型和测试数据 | 逐版本检查文件头，例如 [BSIM4 4.8.3](../references/ngspice-47/src/spicelib/devices/bsim4/b4ld.c) 声明 ECL-2.0，不能只依赖顶层清单 |
 
@@ -184,15 +186,41 @@ cargo run --release --bin spice-si -- cases/prbs7.sp --backend ngspice --out out
 cargo run --release --bin spice-si -- cases/prbs7.sp --backend rust --out out/native
 ```
 
-- Rust API 按仿真任务返回时间数组（秒）、探针名及等长的电压数组（伏）。长波形可分块读取。CLI 回归测试可导出同一数据为 CSV。HSPICE 原生结果文件格式与 .OPTION POST 行为另行验证。
+- Rust API 按仿真任务返回时间数组（秒）、探针名及等长的电压数组（伏）。长波形可分块读取。**CLI 默认将瞬态结果导出为 SPICE3/ngspice 二进制 raw 文件**（格式见第 3.4 节），CSV 仅作调试和回归辅助格式。HSPICE 原生结果文件（.tr0）与 .OPTION POST 行为另行验证。
 - `V(n)` 表示相对地的电压，`V(p,n)` 表示同一时刻的正端减负端。保留网表探针名称和顺序，支持多条 .PROBE、层次路径及多实例。未请求的内部变量不混入探针结果。
 - 对每个 .ALTER 或扫描点分别保存参数、时间轴和电压列。按网表规定的起止时间与输出选项返回实际时间戳。内部试算或拒步不得写入结果。禁止自动裁掉启动过程、相位平移或按码型周期折叠。
 - 未知或歧义节点应报告表达式、原文件和行号，禁止用零填充。时间范围、列长、有限值和任务完成状态均须校验。输出不依赖已知码率或时钟。
 
-第 3.2 节示例对应的 CSV 表头如下。差分表达式含逗号时需按 CSV 规则加引号。
+### 3.4 二进制 raw 文件格式
+
+格式与 ngspice 47 `write` 命令生成的二进制 raw 一致（参考 [rawfile.c](../references/ngspice-47/src/frontend/rawfile.c) 的 `raw_write`），可直接被 ngspice `load`、LTspice 波形查看器及常用 raw 读取库打开。第 3.2 节示例输出 `out/native/prbs7.raw`，文件头如下（ASCII，`\n` 换行）：
+
+```text
+Title: PRBS7 matched channel
+Date: Tue Dec 22 14:10:00 2026
+Plotname: Transient Analysis
+Flags: real
+No. Variables: 4
+No. Points: 260001
+Command: spice-si 0.1.0
+Variables:
+	0	time	time
+	1	v(src)	voltage
+	2	v(tx)	voltage
+	3	v(rx)	voltage
+Binary:
+```
+
+- `Binary:\n` 之后紧跟数据区，按**时间点优先**排列：每个点依次写 `time, v(src), v(tx), v(rx)`，每个值为 8 字节 IEEE-754 double，小端序，无分隔和填充。数据区字节数恒等于 `No. Points × No. Variables × 8`。
+- 第 0 列固定为 `time`（类型 `time`），其余列严格按网表探针顺序排列。`V(n)` 写为 `v(n)`，`V(p,n)` 写为 `v(p,n)`，层次节点保留完整路径如 `v(xlink.n1)`，类型均为 `voltage`。瞬态结果 `Flags` 恒为 `real`。
+- 只写入接受的时间点。流式写出时先预留定宽的 `No. Points` 字段，仿真结束后回填实际点数；仿真异常中止时回填已写点数，并在运行报告中标记失败，不得留下头部与数据不一致的文件。
+- 每个 .ALTER 或扫描点生成一个独立 plot，多个 plot 顺序拼接在同一 raw 文件中，各自带完整文件头，`Plotname` 后附任务标签以区分。
+- 回归测试用自带读取器解析 raw 并逐字节核对头部、点数和数据长度；兼容性测试用参考 ngspice 的 `load` 读回本引擎生成的 raw，并与同一网表的 ngspice 原生 raw 逐列比较。
+
+调试用 CSV 表头与 raw 变量名一一对应，差分表达式含逗号时按 CSV 规则加引号：
 
 ```csv
-time_s,V(src),V(tx),V(rx)
+time,v(src),v(tx),v(rx)
 ```
 
 ## 4. 实施顺序
