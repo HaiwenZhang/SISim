@@ -1,0 +1,8 @@
+netlist = "dc_divider.sp"
+description = "DC voltage divider analytic verification (1.8V * 2k/3k = 1.2V)"
+
+[[checks]]
+kind = "analytic_dc"
+probe = "v(out)"
+expected = 1.2
+tol = 1e-9

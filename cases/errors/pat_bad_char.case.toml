@@ -1,0 +1,4 @@
+netlist = "pat_bad_char.sp"
+expect = "error"
+error_code = "E0207"
+description = "Illegal character 'X' in .PAT bit string produces E0207"

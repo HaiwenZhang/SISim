@@ -1,0 +1,187 @@
+[IBIS Ver] 5.0
+[File Name] synthetic_si.ibs
+[File Rev] 1.0
+[Date] 2026-12-25
+[Source] Self-authored clean-room synthetic IBIS test model for SISim (Apache-2.0)
+[Notes] Synthetic linear-region 50-ohm 1.0V CMOS buffers for unit and regression testing.
+[Copyright] Copyright 2026 The SISim Authors. Licensed under Apache-2.0.
+
+[Component] SYNTH_DEV
+[Manufacturer] SISim Project
+[Package]
+| variable   typ      min      max
+R_pkg        0.10     0.08     0.12
+L_pkg        0.5nH    0.4nH    0.6nH
+C_pkg        0.2pF    0.15pF   0.25pF
+
+[Pin] signal_name  model_name       R_pin  L_pin  C_pin
+1     TX           SYN_OUT_50       NA     NA     NA
+2     RX           SYN_RX_ODT50     NA     NA     NA
+3     IO           SYN_IO_50        NA     NA     NA
+4     TS           SYN_3STATE_50    NA     NA     NA
+5     OD           SYN_OD_50        NA     NA     NA
+
+[Model] SYN_OUT_50
+Model_type Output
+Polarity Non-Inverting
+C_comp 0.5pF 0.4pF 0.6pF
+[Voltage Range] 1.0V 0.95V 1.05V
+[GND Clamp]
+-1.0    -40.0mA  -35.0mA  -45.0mA
+-0.5    -10.0mA   -8.0mA  -12.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 2.0      0.0mA    0.0mA    0.0mA
+[POWER Clamp]
+-1.0     40.0mA   35.0mA   45.0mA
+-0.5     10.0mA    8.0mA   12.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 2.0      0.0mA    0.0mA    0.0mA
+[Pulldown]
+-1.0    -20.0mA  -18.0mA  -22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 0.5     10.0mA    9.0mA   11.0mA
+ 1.0     20.0mA   18.0mA   22.0mA
+ 2.0     40.0mA   36.0mA   44.0mA
+[Pullup]
+-1.0     20.0mA   18.0mA   22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 0.5    -10.0mA   -9.0mA  -11.0mA
+ 1.0    -20.0mA  -18.0mA  -22.0mA
+ 2.0    -40.0mA  -36.0mA  -44.0mA
+[Ramp]
+R_load = 50
+dV/dt_r 0.6V/60pS 0.55V/70pS 0.65V/50pS
+dV/dt_f 0.6V/60pS 0.55V/70pS 0.65V/50pS
+[Rising Waveform]
+R_fixture = 50
+V_fixture = 0.0
+0.0n     0.00V  0.00V  0.00V
+0.05n    0.25V  0.22V  0.28V
+0.10n    0.50V  0.48V  0.52V
+0.20n    0.50V  0.48V  0.52V
+[Rising Waveform]
+R_fixture = 50
+V_fixture = 1.0
+0.0n     0.50V  0.48V  0.52V
+0.05n    0.75V  0.72V  0.78V
+0.10n    1.00V  0.95V  1.05V
+0.20n    1.00V  0.95V  1.05V
+[Falling Waveform]
+R_fixture = 50
+V_fixture = 0.0
+0.0n     0.50V  0.48V  0.52V
+0.05n    0.25V  0.22V  0.28V
+0.10n    0.00V  0.00V  0.00V
+0.20n    0.00V  0.00V  0.00V
+[Falling Waveform]
+R_fixture = 50
+V_fixture = 1.0
+0.0n     1.00V  0.95V  1.05V
+0.05n    0.75V  0.72V  0.78V
+0.10n    0.50V  0.48V  0.52V
+0.20n    0.50V  0.48V  0.52V
+
+[Model] SYN_IO_50
+Model_type I/O
+Polarity Non-Inverting
+Enable Active-High
+Vinl = 0.30V
+Vinh = 0.70V
+C_comp 0.5pF 0.4pF 0.6pF
+[Voltage Range] 1.0V 0.95V 1.05V
+[GND Clamp]
+-1.0    -40.0mA  -35.0mA  -45.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 2.0      0.0mA    0.0mA    0.0mA
+[POWER Clamp]
+-1.0     40.0mA   35.0mA   45.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 2.0      0.0mA    0.0mA    0.0mA
+[Pulldown]
+-1.0    -20.0mA  -18.0mA  -22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 1.0     20.0mA   18.0mA   22.0mA
+ 2.0     40.0mA   36.0mA   44.0mA
+[Pullup]
+-1.0     20.0mA   18.0mA   22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 1.0    -20.0mA  -18.0mA  -22.0mA
+ 2.0    -40.0mA  -36.0mA  -44.0mA
+[Ramp]
+R_load = 50
+dV/dt_r 0.6V/60pS 0.55V/70pS 0.65V/50pS
+dV/dt_f 0.6V/60pS 0.55V/70pS 0.65V/50pS
+
+[Model] SYN_3STATE_50
+Model_type 3-state
+Polarity Non-Inverting
+Enable Active-High
+C_comp 0.4pF 0.35pF 0.45pF
+[Voltage Range] 1.0V 0.95V 1.05V
+[GND Clamp]
+-1.0    -20.0mA  -18.0mA  -22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 2.0      0.0mA    0.0mA    0.0mA
+[POWER Clamp]
+-1.0     20.0mA   18.0mA   22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 2.0      0.0mA    0.0mA    0.0mA
+[Pulldown]
+ 0.0      0.0mA    0.0mA    0.0mA
+ 1.0     20.0mA   18.0mA   22.0mA
+[Pullup]
+ 0.0      0.0mA    0.0mA    0.0mA
+ 1.0    -20.0mA  -18.0mA  -22.0mA
+[Ramp]
+R_load = 50
+dV/dt_r 0.6V/60pS 0.55V/70pS 0.65V/50pS
+dV/dt_f 0.6V/60pS 0.55V/70pS 0.65V/50pS
+
+[Model] SYN_OD_50
+Model_type Open_drain
+Polarity Non-Inverting
+C_comp 0.4pF 0.35pF 0.45pF
+[Voltage Range] 1.0V 0.95V 1.05V
+[GND Clamp]
+-1.0    -20.0mA  -18.0mA  -22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 2.0      0.0mA    0.0mA    0.0mA
+[POWER Clamp]
+-1.0     20.0mA   18.0mA   22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 2.0      0.0mA    0.0mA    0.0mA
+[Pulldown]
+ 0.0      0.0mA    0.0mA    0.0mA
+ 1.0     20.0mA   18.0mA   22.0mA
+[Ramp]
+R_load = 50
+dV/dt_r 0.6V/60pS 0.55V/70pS 0.65V/50pS
+dV/dt_f 0.6V/60pS 0.55V/70pS 0.65V/50pS
+
+[Model] SYN_RX_ODT50
+Model_type Input
+Vinl = 0.25V
+Vinh = 0.40V
+C_comp_power_clamp 0.2pF 0.15pF 0.25pF
+C_comp_gnd_clamp   0.2pF 0.15pF 0.25pF
+[Voltage Range] 1.0V 0.95V 1.05V
+[Add Submodel]
+SYN_ODT_50 Non-Driving
+[GND Clamp]
+-1.0    -20.0mA  -18.0mA  -22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 2.0      0.0mA    0.0mA    0.0mA
+[POWER Clamp]
+-1.0     20.0mA   18.0mA   22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 2.0      0.0mA    0.0mA    0.0mA
+
+[Submodel] SYN_ODT_50
+Submodel_type Dynamic_clamp
+[GND Clamp]
+-1.0    -20.0mA  -18.0mA  -22.0mA
+ 0.0      0.0mA    0.0mA    0.0mA
+ 1.0     20.0mA   18.0mA   22.0mA
+ 2.0     40.0mA   36.0mA   44.0mA
+
+[End]

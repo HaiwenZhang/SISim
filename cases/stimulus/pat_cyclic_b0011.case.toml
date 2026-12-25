@@ -1,0 +1,36 @@
+netlist = "pat_cyclic_b0011.sp"
+description = "PAT cyclic B0011 (R=-1): verifies 4th->5th bit falling edge centered at t=5.0ns"
+
+[[checks]]
+kind = "at_time"
+probe = "v(src)"
+t = 2.5e-9
+expected = 0.0
+tol = 1e-6
+
+[[checks]]
+kind = "at_time"
+probe = "v(src)"
+t = 4.5e-9
+expected = 1.0
+tol = 1e-6
+
+[[checks]]
+kind = "edge_time"
+probe = "v(src)"
+threshold = 0.5
+t_start = 4.5e-9
+rising = false
+t_expected = 5.0e-9
+tol_t = 5e-12
+
+[[checks]]
+kind = "at_time"
+probe = "v(src)"
+t = 5.5e-9
+expected = 0.0
+tol = 1e-6
+
+[[checks]]
+kind = "dual_backend"
+tol_v = 1e-3

@@ -1,0 +1,41 @@
+netlist = "tdr_reflections.sp"
+description = "TDR open (+2x) & short (0V) reflections at 2*td=1.0ns + dual-backend"
+
+[[checks]]
+kind = "at_time"
+probe = "v(tx_open)"
+t = 0.7e-9
+expected = 0.5
+tol = 2e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(rx_open)"
+t = 1.0e-9
+expected = 1.0
+tol = 2e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(tx_open)"
+t = 1.8e-9
+expected = 1.0
+tol = 2e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(tx_short)"
+t = 0.7e-9
+expected = 0.5
+tol = 2e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(tx_short)"
+t = 1.8e-9
+expected = 0.0
+tol = 2e-3
+
+[[checks]]
+kind = "dual_backend"
+tol_v = 5e-3

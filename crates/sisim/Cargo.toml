@@ -1,0 +1,21 @@
+[package]
+name = "sisim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sisim-source.workspace = true
+sisim-wave.workspace = true
+sisim-netlist.workspace = true
+sisim-touchstone.workspace = true
+sisim-ir.workspace = true
+sisim-elab.workspace = true
+sisim-fit.workspace = true
+sisim-engine.workspace = true
+sisim-ngspice.workspace = true
+rayon.workspace = true
+thiserror.workspace = true

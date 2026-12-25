@@ -1,0 +1,4 @@
+netlist = "missing_include.sp"
+expect = "error"
+error_code = "E0001"
+description = "Missing .INC file produces E0001"

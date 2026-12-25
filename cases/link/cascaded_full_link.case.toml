@@ -1,0 +1,16 @@
+netlist = "cascaded_full_link.sp"
+description = "Cascaded IBIS Tx -> RLC pkg -> Touchstone trace -> .sp connector -> IBIS Rx + raw load"
+
+[[checks]]
+kind = "bounds"
+probe = "v(rx_pad)"
+min = -0.25
+max = 0.85
+
+[[checks]]
+kind = "min_swing"
+probe = "v(rx_pad)"
+min_swing = 0.30
+
+[[checks]]
+kind = "ngspice_raw_load"

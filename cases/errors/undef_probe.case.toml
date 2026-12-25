@@ -1,0 +1,4 @@
+netlist = "undef_probe.sp"
+expect = "error"
+error_code = "E0307"
+description = "Probing nonexistent node produces E0307 (never silent zero)"

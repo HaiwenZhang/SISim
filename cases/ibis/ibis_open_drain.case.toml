@@ -1,0 +1,16 @@
+netlist = "ibis_open_drain.sp"
+description = "IBIS Open_drain: pulldown active at din=0 (0.5V divider), high-Z at din=1 (1.0V via R_pu)"
+
+[[checks]]
+kind = "at_time"
+probe = "v(pad)"
+t = 0.2e-9
+expected = 0.5
+tol = 5e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(pad)"
+t = 1.2e-9
+expected = 1.0
+tol = 5e-3

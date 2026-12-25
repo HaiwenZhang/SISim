@@ -1,0 +1,20 @@
+netlist = "subckt_hier_probe.sp"
+description = "Subcircuit parameter scoping + hierarchical probe v(xlink.mid)"
+
+[[checks]]
+kind = "at_time"
+probe = "v(xlink.mid)"
+t = 1.8e-9
+expected = 0.75
+tol = 2e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(out)"
+t = 1.8e-9
+expected = 0.5
+tol = 2e-3
+
+[[checks]]
+kind = "dual_backend"
+tol_v = 2e-3

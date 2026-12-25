@@ -1,0 +1,17 @@
+netlist = "rlc_ringing.sp"
+description = "Underdamped RLC ringing vs exact closed-form & ngspice"
+
+[[checks]]
+kind = "analytic_rlc_step"
+probe = "v(out)"
+v_final = 1.0
+r = 20.0
+l = 2e-8
+c = 5e-12
+t_start = 5e-10
+tr = 1e-11
+tol = 3e-3
+
+[[checks]]
+kind = "dual_backend"
+tol_v = 2e-3

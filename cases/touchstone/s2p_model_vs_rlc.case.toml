@@ -1,0 +1,11 @@
+netlist = "s2p_model_vs_rlc.sp"
+description = "S-element via .MODEL S + MNAME= matches equivalent RLC pi-network (<= 5 mV)"
+
+[[checks]]
+kind = "file_equivalence"
+other_netlist = "s2p_ref_rlc.sp"
+tol_v = 5e-3
+
+[[checks]]
+kind = "dual_backend"
+tol_v = 5e-3

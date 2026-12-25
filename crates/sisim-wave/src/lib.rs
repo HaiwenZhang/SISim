@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The SISim Authors
+
+pub mod chunked;
+pub mod compare;
+pub mod csv;
+pub mod header;
+pub mod memory;
+pub mod raw;
+pub mod sink;
+pub mod validate;
+
+pub use compare::{
+    CompareReport, canonical_signal_name, compare_waveforms, edge_crossing_time, interpolate_at,
+};
+pub use csv::CsvSink;
+pub use header::{ColumnInfo, ColumnKind, RunStatus, WaveHeader};
+pub use memory::{MemorySink, Waveforms};
+pub use raw::{RawPlot, RawSink, read_raw_file};
+pub use sink::WaveSink;
+pub use validate::{ValidationError, validate_waveforms};

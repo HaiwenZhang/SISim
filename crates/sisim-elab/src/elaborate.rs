@@ -1,0 +1,1854 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The SISim Authors
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use sisim_expr::{BinOp, Expr, UnaryOp, parse_expr};
+use sisim_ibis::{Corner, ModelType};
+use sisim_ir::analysis::IntegrationMethod;
+use sisim_ir::*;
+use sisim_netlist::*;
+use sisim_source::code::*;
+use sisim_source::{Diagnostic, Origin, SearchPath, SourceMap};
+
+use crate::external::ExternalCache;
+use crate::params::ParamScope;
+use crate::stimulus::elaborate_waveform;
+
+#[derive(Debug)]
+pub struct ElabOutput {
+    pub jobs: Vec<SimJob>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone)]
+struct SubcktDef {
+    header: SubcktHeader,
+    body: Vec<Stmt>,
+    origin: Origin,
+}
+
+pub fn elaborate(
+    deck: &Deck,
+    sources: &SourceMap,
+    top_dir: Option<PathBuf>,
+) -> Result<ElabOutput, Vec<Diagnostic>> {
+    // Partition statements into base deck + `.ALTER` variants
+    let mut base_stmts: Vec<Stmt> = Vec::new();
+    let mut alters: Vec<(Option<String>, Vec<Stmt>)> = Vec::new();
+    let mut in_alter = false;
+
+    for stmt in &deck.stmts {
+        match &stmt.kind {
+            StmtKind::Alter(label) => {
+                in_alter = true;
+                alters.push((label.clone(), Vec::new()));
+            }
+            StmtKind::End => break,
+            _ => {
+                if in_alter {
+                    alters.last_mut().unwrap().1.push(stmt.clone());
+                } else {
+                    base_stmts.push(stmt.clone());
+                }
+            }
+        }
+    }
+
+    let base_has_analysis = base_stmts.iter().any(|s| {
+        matches!(
+            s.kind,
+            StmtKind::Tran(_) | StmtKind::Op | StmtKind::StatEye(_)
+        )
+    });
+
+    let mut variant_runs: Vec<(Option<String>, Vec<Stmt>)> = Vec::new();
+    if base_has_analysis || alters.is_empty() {
+        variant_runs.push((None, base_stmts.clone()));
+    }
+    for (idx, (label, extra)) in alters.into_iter().enumerate() {
+        let mut combined = base_stmts.clone();
+        combined.extend(extra);
+        let run_label = label.or_else(|| Some(format!("alter_{}", idx + 1)));
+        variant_runs.push((run_label, combined));
+    }
+
+    let mut ext_cache = ExternalCache::default();
+    let mut jobs = Vec::new();
+    let mut all_diags = Vec::new();
+
+    for (label, stmts) in variant_runs {
+        let mut search = SearchPath::new(top_dir.clone());
+        let mut job_diags = Vec::new();
+        if let Some(job) = elaborate_variant(
+            &deck.title,
+            label,
+            &stmts,
+            sources,
+            &mut search,
+            &mut ext_cache,
+            &mut job_diags,
+        ) {
+            jobs.push(job);
+        }
+        all_diags.extend(job_diags);
+    }
+
+    let has_errors = all_diags.iter().any(Diagnostic::is_error);
+    if has_errors {
+        Err(all_diags)
+    } else {
+        Ok(ElabOutput {
+            jobs,
+            warnings: all_diags,
+        })
+    }
+}
+
+fn elaborate_variant(
+    title: &str,
+    label: Option<String>,
+    stmts: &[Stmt],
+    sources: &SourceMap,
+    search: &mut SearchPath,
+    ext_cache: &mut ExternalCache,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<SimJob> {
+    // 1. Collect options, globals, subckts, models, pats, params, and top-level body statements
+    let mut options = Options::default();
+    let mut globals: HashSet<String> = HashSet::new();
+    globals.insert("0".into());
+    globals.insert("gnd".into());
+    globals.insert("gnd!".into());
+
+    let mut subckts: HashMap<String, SubcktDef> = HashMap::new();
+    let mut models: HashMap<String, (ModelCard, Origin)> = HashMap::new();
+    let mut pat_defs: HashMap<String, String> = HashMap::new();
+    let mut top_params: Vec<(ParamDef, Origin)> = Vec::new();
+    let mut top_elements: Vec<Stmt> = Vec::new();
+    let mut top_probes: Vec<(ProbeCmd, Origin)> = Vec::new();
+    let mut ic_cmds: Vec<(Vec<(String, String)>, Origin)> = Vec::new();
+    let mut nodeset_cmds: Vec<(Vec<(String, String)>, Origin)> = Vec::new();
+    let mut tran_cmd: Option<(TranCmd, Origin)> = None;
+    let mut op_origin: Option<Origin> = None;
+    let mut stateye_cmd: Option<(Vec<(String, String)>, Origin)> = None;
+
+    // First scan `.OPTION` for `redefsub` & `search`
+    for stmt in stmts {
+        if let StmtKind::Option(items) = &stmt.kind {
+            apply_options(items, &mut options, search, sources, &stmt.origin);
+        }
+    }
+
+    // Pre-parse distinct Touchstone / IBIS files in parallel when running in a multi-thread pool
+    ext_cache.preload_deck_files(stmts, sources, search);
+
+    let mut subckt_stack: Vec<(SubcktHeader, Vec<Stmt>, Origin)> = Vec::new();
+
+    for stmt in stmts {
+        if let StmtKind::Subckt(hdr) = &stmt.kind {
+            subckt_stack.push((hdr.clone(), Vec::new(), stmt.origin.clone()));
+            continue;
+        }
+        if let StmtKind::Ends(_) = &stmt.kind {
+            if let Some((hdr, body, origin)) = subckt_stack.pop() {
+                let key = hdr.name.to_ascii_lowercase();
+                if subckts.contains_key(&key) {
+                    if options.redefsub {
+                        diags.push(Diagnostic::warning(
+                            W_SUBCKT_REDEF,
+                            format!("redefining subcircuit '{}'", hdr.name),
+                            origin.clone(),
+                        ));
+                    } else {
+                        diags.push(Diagnostic::error(
+                            E_DUPLICATE_SUBCKT,
+                            format!(
+                                "duplicate .SUBCKT '{}' (use .OPTION REDEFSUB=1 to allow redefinition)",
+                                hdr.name
+                            ),
+                            origin.clone(),
+                        ));
+                    }
+                }
+                subckts.insert(
+                    key,
+                    SubcktDef {
+                        header: hdr,
+                        body,
+                        origin,
+                    },
+                );
+            } else {
+                diags.push(Diagnostic::error(
+                    E_UNMATCHED_ENDS,
+                    "unmatched .ENDS outside any .SUBCKT",
+                    stmt.origin.clone(),
+                ));
+            }
+            continue;
+        }
+
+        if let Some((_, body, _)) = subckt_stack.last_mut() {
+            body.push(stmt.clone());
+            continue;
+        }
+
+        match &stmt.kind {
+            StmtKind::Element(_) => top_elements.push(stmt.clone()),
+            StmtKind::Param(defs) => {
+                for d in defs {
+                    top_params.push((d.clone(), stmt.origin.clone()));
+                }
+            }
+            StmtKind::Model(mc) => {
+                models.insert(
+                    mc.name.to_ascii_lowercase(),
+                    (mc.clone(), stmt.origin.clone()),
+                );
+            }
+            StmtKind::Pat(pd) => {
+                pat_defs.insert(pd.name.to_ascii_lowercase(), pd.data.clone());
+            }
+            StmtKind::Global(nodes) => {
+                for n in nodes {
+                    globals.insert(n.to_ascii_lowercase());
+                }
+            }
+            StmtKind::Temp(t) => {
+                if let Ok(val) = sisim_expr::parse_number(t.trim()) {
+                    options.temp_c = val;
+                }
+            }
+            StmtKind::Tran(tc) => tran_cmd = Some((tc.clone(), stmt.origin.clone())),
+            StmtKind::Op => op_origin = Some(stmt.origin.clone()),
+            StmtKind::StatEye(params) => stateye_cmd = Some((params.clone(), stmt.origin.clone())),
+            StmtKind::Probe(pc) => top_probes.push((pc.clone(), stmt.origin.clone())),
+            StmtKind::Ic(pairs) => ic_cmds.push((pairs.clone(), stmt.origin.clone())),
+            StmtKind::Nodeset(pairs) => nodeset_cmds.push((pairs.clone(), stmt.origin.clone())),
+            StmtKind::Option(_)
+            | StmtKind::Print(_)
+            | StmtKind::Measure(_)
+            | StmtKind::End
+            | StmtKind::Alter(_)
+            | StmtKind::Subckt(_)
+            | StmtKind::Ends(_) => {}
+            StmtKind::Unknown(cmd) => {
+                diags.push(Diagnostic::error(
+                    E_UNKNOWN_DOT,
+                    format!("unsupported dot command '{cmd}'"),
+                    stmt.origin.clone(),
+                ));
+            }
+        }
+    }
+
+    if let Some((hdr, _, origin)) = subckt_stack.pop() {
+        diags.push(Diagnostic::error(
+            E_UNCLOSED_SUBCKT,
+            format!("unclosed .SUBCKT '{}' missing .ENDS", hdr.name),
+            origin,
+        ));
+    }
+
+    // 2. Resolve top-level parameters
+    let mut top_scope = ParamScope::new();
+    top_scope.define_batch(&top_params, diags);
+
+    // 3. Expand elements recursively into flat IR Circuit
+    let mut nodes = NodeTable::new();
+    let mut devices = Vec::new();
+    let mut ctx = ExpandCtx {
+        nodes: &mut nodes,
+        devices: &mut devices,
+        subckts: &subckts,
+        models: &models,
+        pat_defs: &pat_defs,
+        globals: &globals,
+        sources,
+        search,
+        ext_cache,
+        diags,
+    };
+
+    for stmt in &top_elements {
+        if let StmtKind::Element(card) = &stmt.kind {
+            expand_element(card, "", None, &top_scope, &stmt.origin, 0, &mut ctx);
+        }
+    }
+
+    // 4. Elaborate `.IC` and `.NODESET`
+    let mut ic = Vec::new();
+    for (pairs, origin) in &ic_cmds {
+        for (node_name, val_str) in pairs {
+            if let Some(nid) = nodes.lookup(node_name)
+                && let Some(v) = top_scope.eval_str(val_str, origin, diags)
+            {
+                ic.push((nid, v));
+            }
+        }
+    }
+    let mut nodeset = Vec::new();
+    for (pairs, origin) in &nodeset_cmds {
+        for (node_name, val_str) in pairs {
+            if let Some(nid) = nodes.lookup(node_name)
+                && let Some(v) = top_scope.eval_str(val_str, origin, diags)
+            {
+                nodeset.push((nid, v));
+            }
+        }
+    }
+
+    // 5. Elaborate analysis
+    let (analysis, analysis_origin) = if let Some((se_params, origin)) = stateye_cmd {
+        let ui = se_params
+            .iter()
+            .find(|(k, _)| k == "t")
+            .and_then(|(_, v)| top_scope.eval_str(v, &origin, diags));
+        let trf = se_params
+            .iter()
+            .find(|(k, _)| k == "trf")
+            .and_then(|(_, v)| top_scope.eval_str(v, &origin, diags));
+        (
+            Analysis::StatEye(StatEyeConfig {
+                ui,
+                trf,
+                params: se_params,
+            }),
+            origin,
+        )
+    } else if let Some((tc, origin)) = tran_cmd {
+        let tstep = top_scope.eval_str(&tc.tstep, &origin, diags)?;
+        let tstop = top_scope.eval_str(&tc.tstop, &origin, diags)?;
+        let tstart = match &tc.tstart {
+            Some(s) => top_scope.eval_str(s, &origin, diags)?,
+            None => 0.0,
+        };
+        let tmax = match &tc.tmax {
+            Some(s) => Some(top_scope.eval_str(s, &origin, diags)?),
+            None => None,
+        };
+        (
+            Analysis::Tran(TranAnalysis {
+                tstep,
+                tstop,
+                tstart,
+                tmax,
+                uic: tc.uic,
+            }),
+            origin,
+        )
+    } else if let Some(origin) = op_origin {
+        (Analysis::Op, origin)
+    } else {
+        diags.push(Diagnostic::error(
+            E_NO_ANALYSIS,
+            "no analysis command (.TRAN, .OP, or .STATEYE) specified in netlist",
+            Origin::synthetic(),
+        ));
+        return None;
+    };
+
+    // 6. Bind probes (strict: unknown node MUST error, never zero-fill!)
+    let mut probes = Vec::new();
+    for (pc, origin) in &top_probes {
+        let is_stateye_probe = pc.analysis.as_deref() == Some("stateye");
+        if is_stateye_probe {
+            continue;
+        }
+        for item in &pc.items {
+            match item {
+                ProbeItemAst::Voltage {
+                    node_pos,
+                    node_neg,
+                    raw,
+                } => {
+                    let Some(np) = nodes.lookup(node_pos) else {
+                        diags.push(Diagnostic::error(
+                            E_UNDEF_PROBE_NODE,
+                            format!("probe '{raw}' references undefined node '{node_pos}'"),
+                            origin.clone(),
+                        ));
+                        continue;
+                    };
+                    if let Some(neg_name) = node_neg {
+                        let Some(nn) = nodes.lookup(neg_name) else {
+                            diags.push(Diagnostic::error(
+                                E_UNDEF_PROBE_NODE,
+                                format!("probe '{raw}' references undefined node '{neg_name}'"),
+                                origin.clone(),
+                            ));
+                            continue;
+                        };
+                        probes.push(ProbeSpec {
+                            label: format!(
+                                "v({},{})",
+                                node_pos.to_ascii_lowercase(),
+                                neg_name.to_ascii_lowercase()
+                            ),
+                            expr: ProbeExpr::DiffVoltage(np, nn),
+                            origin: origin.clone(),
+                        });
+                    } else {
+                        probes.push(ProbeSpec {
+                            label: format!("v({})", node_pos.to_ascii_lowercase()),
+                            expr: ProbeExpr::NodeVoltage(np),
+                            origin: origin.clone(),
+                        });
+                    }
+                }
+                ProbeItemAst::Current { device, raw } => {
+                    let dev_lower = device.to_ascii_lowercase();
+                    if !devices
+                        .iter()
+                        .any(|d| d.name.eq_ignore_ascii_case(&dev_lower))
+                    {
+                        diags.push(Diagnostic::error(
+                            E_UNDEF_ELEMENT,
+                            format!("probe '{raw}' references undefined device '{device}'"),
+                            origin.clone(),
+                        ));
+                        continue;
+                    }
+                    probes.push(ProbeSpec {
+                        label: format!("i({dev_lower})"),
+                        expr: ProbeExpr::BranchCurrent(dev_lower),
+                        origin: origin.clone(),
+                    });
+                }
+                ProbeItemAst::ParExpr { alias, expr, raw } => {
+                    if let Some(pexpr) = bind_par_probe_expr(expr, &nodes, origin, raw, diags) {
+                        probes.push(ProbeSpec {
+                            label: alias.to_ascii_lowercase(),
+                            expr: pexpr,
+                            origin: origin.clone(),
+                        });
+                    }
+                }
+                ProbeItemAst::StatEye { .. } => {}
+            }
+        }
+    }
+
+    // If `.TRAN` has no explicit probes and `.option probe` is not set, probe all non-ground nodes
+    if probes.is_empty() && matches!(analysis, Analysis::Tran(_)) && !options.probe_only {
+        for idx in 1..nodes.num_nodes() {
+            let nid = NodeId(idx as u32);
+            let name = nodes.name(nid).to_string();
+            probes.push(ProbeSpec {
+                label: format!("v({name})"),
+                expr: ProbeExpr::NodeVoltage(nid),
+                origin: analysis_origin.clone(),
+            });
+        }
+    }
+
+    Some(SimJob {
+        title: title.to_string(),
+        label,
+        circuit: Circuit {
+            nodes,
+            devices,
+            ic,
+            nodeset,
+        },
+        analysis,
+        options,
+        probes,
+        analysis_origin,
+    })
+}
+
+fn bind_par_probe_expr(
+    expr_str: &str,
+    nodes: &NodeTable,
+    origin: &Origin,
+    raw: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<ProbeExpr> {
+    let ast = match parse_expr(expr_str) {
+        Ok(e) => e,
+        Err(err) => {
+            diags.push(Diagnostic::error(
+                E_EXPR_SYNTAX,
+                format!("cannot parse probe expression '{raw}': {err}"),
+                origin.clone(),
+            ));
+            return None;
+        }
+    };
+    let mut terms: Vec<(f64, NodeId)> = Vec::new();
+    let mut offset = 0.0_f64;
+    if !extract_linear_voltage(
+        &ast,
+        1.0,
+        nodes,
+        &mut terms,
+        &mut offset,
+        origin,
+        raw,
+        diags,
+    ) {
+        return None;
+    }
+    Some(ProbeExpr::LinearVoltage { terms, offset })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_linear_voltage(
+    expr: &Expr,
+    scale: f64,
+    nodes: &NodeTable,
+    terms: &mut Vec<(f64, NodeId)>,
+    offset: &mut f64,
+    origin: &Origin,
+    raw: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    match expr {
+        Expr::Number(v) => {
+            *offset += scale * v;
+            true
+        }
+        Expr::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => extract_linear_voltage(expr, scale, nodes, terms, offset, origin, raw, diags),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => extract_linear_voltage(expr, -scale, nodes, terms, offset, origin, raw, diags),
+        Expr::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } => {
+            extract_linear_voltage(lhs, scale, nodes, terms, offset, origin, raw, diags)
+                && extract_linear_voltage(rhs, scale, nodes, terms, offset, origin, raw, diags)
+        }
+        Expr::Binary {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+        } => {
+            extract_linear_voltage(lhs, scale, nodes, terms, offset, origin, raw, diags)
+                && extract_linear_voltage(rhs, -scale, nodes, terms, offset, origin, raw, diags)
+        }
+        Expr::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (Expr::Number(k), other) | (other, Expr::Number(k)) => {
+                extract_linear_voltage(other, scale * k, nodes, terms, offset, origin, raw, diags)
+            }
+            _ => {
+                diags.push(Diagnostic::error(
+                    E_EXPR_EVAL,
+                    format!("nonlinear multiplication in probe '{raw}' is not supported"),
+                    origin.clone(),
+                ));
+                false
+            }
+        },
+        Expr::Binary {
+            op: BinOp::Div,
+            lhs,
+            rhs,
+        } => {
+            if let Expr::Number(k) = rhs.as_ref()
+                && *k != 0.0
+            {
+                extract_linear_voltage(lhs, scale / k, nodes, terms, offset, origin, raw, diags)
+            } else {
+                diags.push(Diagnostic::error(
+                    E_EXPR_EVAL,
+                    format!("unsupported division in probe '{raw}'"),
+                    origin.clone(),
+                ));
+                false
+            }
+        }
+        Expr::Call { name, args } if name == "v" => {
+            if args.is_empty() || args.len() > 2 {
+                diags.push(Diagnostic::error(
+                    E_SYNTAX,
+                    format!("invalid v(...) call in probe '{raw}'"),
+                    origin.clone(),
+                ));
+                return false;
+            }
+            let Expr::Ident(n1) = &args[0] else {
+                diags.push(Diagnostic::error(
+                    E_SYNTAX,
+                    format!("expected node name in v(...) of probe '{raw}'"),
+                    origin.clone(),
+                ));
+                return false;
+            };
+            let Some(id1) = nodes.lookup(n1) else {
+                diags.push(Diagnostic::error(
+                    E_UNDEF_PROBE_NODE,
+                    format!("probe '{raw}' references undefined node '{n1}'"),
+                    origin.clone(),
+                ));
+                return false;
+            };
+            terms.push((scale, id1));
+            if let Some(arg2) = args.get(1) {
+                let Expr::Ident(n2) = arg2 else {
+                    return false;
+                };
+                let Some(id2) = nodes.lookup(n2) else {
+                    diags.push(Diagnostic::error(
+                        E_UNDEF_PROBE_NODE,
+                        format!("probe '{raw}' references undefined node '{n2}'"),
+                        origin.clone(),
+                    ));
+                    return false;
+                };
+                terms.push((-scale, id2));
+            }
+            true
+        }
+        _ => {
+            diags.push(Diagnostic::error(
+                E_EXPR_EVAL,
+                format!("unsupported expression form in probe '{raw}'"),
+                origin.clone(),
+            ));
+            false
+        }
+    }
+}
+
+fn apply_options(
+    items: &[OptionItem],
+    opts: &mut Options,
+    search: &mut SearchPath,
+    sources: &SourceMap,
+    origin: &Origin,
+) {
+    for item in items {
+        let val = item.value.as_deref();
+        match item.name.as_str() {
+            "reltol" => {
+                if let Some(v) = val.and_then(|s| sisim_expr::parse_number(s).ok()) {
+                    opts.reltol = v;
+                }
+            }
+            "vntol" | "absv" => {
+                if let Some(v) = val.and_then(|s| sisim_expr::parse_number(s).ok()) {
+                    opts.vntol = v;
+                }
+            }
+            "abstol" | "absi" => {
+                if let Some(v) = val.and_then(|s| sisim_expr::parse_number(s).ok()) {
+                    opts.abstol = v;
+                }
+            }
+            "gmin" | "gmindc" => {
+                if let Some(v) = val.and_then(|s| sisim_expr::parse_number(s).ok()) {
+                    opts.gmin = v;
+                }
+            }
+            "gshunt" => {
+                if let Some(v) = val.and_then(|s| sisim_expr::parse_number(s).ok()) {
+                    opts.gshunt = v;
+                }
+            }
+            "method" => {
+                if let Some(m) = val {
+                    match m.to_ascii_lowercase().as_str() {
+                        "trap" | "trapezoidal" => opts.method = IntegrationMethod::Trap,
+                        "gear" => opts.method = IntegrationMethod::Gear,
+                        "be" | "bdf1" => opts.method = IntegrationMethod::BackwardEuler,
+                        _ => {}
+                    }
+                }
+            }
+            "redefsub" => {
+                opts.redefsub = val.map(|v| v != "0").unwrap_or(true);
+            }
+            "post" => {
+                opts.post_binary = val
+                    .map(|v| !v.eq_ignore_ascii_case("ascii"))
+                    .unwrap_or(true);
+            }
+            "probe" => {
+                opts.probe_only = val.map(|v| v != "0").unwrap_or(true);
+            }
+            "search" => {
+                if let Some(dir_s) = val {
+                    let cleaned = dir_s.trim_matches(|c| c == '\'' || c == '"');
+                    let p = PathBuf::from(cleaned);
+                    let resolved = if p.is_absolute() {
+                        p
+                    } else if let Some(cur) =
+                        sources.get(origin.span.file).and_then(|f| f.path.parent())
+                    {
+                        cur.join(p)
+                    } else {
+                        p
+                    };
+                    search.add_search_dir(resolved);
+                }
+            }
+            // Known benign HSPICE output/listing options (accepted cleanly)
+            "post_version" | "lis_new" | "ingold" | "numdgt" | "measdgt" | "nomod" | "nopage"
+            | "node" | "brief" | "acct" | "accurate" | "runlvl" | "kcltest" => {}
+            _ => {}
+        }
+    }
+}
+
+struct ExpandCtx<'a> {
+    nodes: &'a mut NodeTable,
+    devices: &'a mut Vec<Device>,
+    subckts: &'a HashMap<String, SubcktDef>,
+    models: &'a HashMap<String, (ModelCard, Origin)>,
+    pat_defs: &'a HashMap<String, String>,
+    globals: &'a HashSet<String>,
+    sources: &'a SourceMap,
+    search: &'a SearchPath,
+    ext_cache: &'a mut ExternalCache,
+    diags: &'a mut Vec<Diagnostic>,
+}
+
+fn qualify_name(hier: &str, name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if hier.is_empty() {
+        lower
+    } else {
+        format!("{hier}.{lower}")
+    }
+}
+
+fn map_node(
+    raw_node: &str,
+    hier: &str,
+    port_map: Option<&HashMap<String, NodeId>>,
+    ctx: &mut ExpandCtx<'_>,
+) -> NodeId {
+    let lower = raw_node.to_ascii_lowercase();
+    if lower == "0" || lower == "gnd" || lower == "gnd!" {
+        return NodeId::GROUND;
+    }
+    if let Some(pm) = port_map
+        && let Some(&nid) = pm.get(&lower)
+    {
+        return nid;
+    }
+    if ctx.globals.contains(&lower) {
+        return ctx.nodes.intern(&lower);
+    }
+    let full = qualify_name(hier, &lower);
+    ctx.nodes.intern(&full)
+}
+
+fn find_kv<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_element(
+    card: &ElementCard,
+    hier: &str,
+    port_map: Option<&HashMap<String, NodeId>>,
+    scope: &ParamScope,
+    origin: &Origin,
+    depth: usize,
+    ctx: &mut ExpandCtx<'_>,
+) {
+    let dev_origin = origin.clone().with_hier(hier);
+    let dev_name = qualify_name(hier, &card.name);
+
+    match &card.kind {
+        ElementKind::Resistor { n1, n2, value, .. } => {
+            let n1 = map_node(n1, hier, port_map, ctx);
+            let n2 = map_node(n2, hier, port_map, ctx);
+            if let Some(r) = scope.eval_str(value, &dev_origin, ctx.diags) {
+                ctx.devices.push(Device {
+                    name: dev_name,
+                    kind: DeviceKind::Resistor {
+                        n1,
+                        n2,
+                        resistance: r,
+                    },
+                    origin: dev_origin,
+                });
+            }
+        }
+        ElementKind::Capacitor {
+            n1,
+            n2,
+            value,
+            params,
+        } => {
+            let n1 = map_node(n1, hier, port_map, ctx);
+            let n2 = map_node(n2, hier, port_map, ctx);
+            let ic = find_kv(params, "ic").and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags));
+            if let Some(c) = scope.eval_str(value, &dev_origin, ctx.diags) {
+                ctx.devices.push(Device {
+                    name: dev_name,
+                    kind: DeviceKind::Capacitor {
+                        n1,
+                        n2,
+                        capacitance: c,
+                        ic,
+                    },
+                    origin: dev_origin,
+                });
+            }
+        }
+        ElementKind::Inductor {
+            n1,
+            n2,
+            value,
+            params,
+        } => {
+            let n1 = map_node(n1, hier, port_map, ctx);
+            let n2 = map_node(n2, hier, port_map, ctx);
+            let ic = find_kv(params, "ic").and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags));
+            if let Some(l) = scope.eval_str(value, &dev_origin, ctx.diags) {
+                ctx.devices.push(Device {
+                    name: dev_name,
+                    kind: DeviceKind::Inductor {
+                        n1,
+                        n2,
+                        inductance: l,
+                        ic,
+                    },
+                    origin: dev_origin,
+                });
+            }
+        }
+        ElementKind::Mutual { l1, l2, k } => {
+            if let Some(k_val) = scope.eval_str(k, &dev_origin, ctx.diags) {
+                ctx.devices.push(Device {
+                    name: dev_name,
+                    kind: DeviceKind::Mutual {
+                        l1_name: qualify_name(hier, l1),
+                        l2_name: qualify_name(hier, l2),
+                        k: k_val,
+                    },
+                    origin: dev_origin,
+                });
+            }
+        }
+        ElementKind::VSource {
+            n_pos,
+            n_neg,
+            dc,
+            waveform,
+            params,
+        } => {
+            let np = map_node(n_pos, hier, port_map, ctx);
+            let nn = map_node(n_neg, hier, port_map, ctx);
+            let wf = if let Some(wf_ast) = waveform {
+                match elaborate_waveform(wf_ast, scope, ctx.pat_defs, &dev_origin, ctx.diags) {
+                    Some(w) => w,
+                    None => return,
+                }
+            } else {
+                let dcv = match dc {
+                    Some(s) => match scope.eval_str(s, &dev_origin, ctx.diags) {
+                        Some(v) => v,
+                        None => return,
+                    },
+                    None => 0.0,
+                };
+                Waveform::Dc(dcv)
+            };
+            let dc_val = match dc {
+                Some(s) => scope
+                    .eval_str(s, &dev_origin, ctx.diags)
+                    .unwrap_or_else(|| wf.dc_value()),
+                None => wf.dc_value(),
+            };
+            let rout = find_kv(params, "rout")
+                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                .unwrap_or_else(|| wf.rout());
+            ctx.devices.push(Device {
+                name: dev_name,
+                kind: DeviceKind::VSource {
+                    n_pos: np,
+                    n_neg: nn,
+                    dc: dc_val,
+                    waveform: wf,
+                    rout,
+                },
+                origin: dev_origin,
+            });
+        }
+        ElementKind::ISource {
+            n_pos,
+            n_neg,
+            dc,
+            waveform,
+            ..
+        } => {
+            let np = map_node(n_pos, hier, port_map, ctx);
+            let nn = map_node(n_neg, hier, port_map, ctx);
+            let wf = if let Some(wf_ast) = waveform {
+                match elaborate_waveform(wf_ast, scope, ctx.pat_defs, &dev_origin, ctx.diags) {
+                    Some(w) => w,
+                    None => return,
+                }
+            } else {
+                let dcv = match dc {
+                    Some(s) => match scope.eval_str(s, &dev_origin, ctx.diags) {
+                        Some(v) => v,
+                        None => return,
+                    },
+                    None => 0.0,
+                };
+                Waveform::Dc(dcv)
+            };
+            let dc_val = match dc {
+                Some(s) => scope
+                    .eval_str(s, &dev_origin, ctx.diags)
+                    .unwrap_or_else(|| wf.dc_value()),
+                None => wf.dc_value(),
+            };
+            ctx.devices.push(Device {
+                name: dev_name,
+                kind: DeviceKind::ISource {
+                    n_pos: np,
+                    n_neg: nn,
+                    dc: dc_val,
+                    waveform: wf,
+                },
+                origin: dev_origin,
+            });
+        }
+        ElementKind::Vcvs {
+            n_pos,
+            n_neg,
+            nc_pos,
+            nc_neg,
+            gain,
+        } => {
+            let np = map_node(n_pos, hier, port_map, ctx);
+            let nn = map_node(n_neg, hier, port_map, ctx);
+            let ncp = map_node(nc_pos, hier, port_map, ctx);
+            let ncn = map_node(nc_neg, hier, port_map, ctx);
+            if let Some(g) = scope.eval_str(gain, &dev_origin, ctx.diags) {
+                ctx.devices.push(Device {
+                    name: dev_name,
+                    kind: DeviceKind::Vcvs {
+                        n_pos: np,
+                        n_neg: nn,
+                        nc_pos: ncp,
+                        nc_neg: ncn,
+                        gain: g,
+                    },
+                    origin: dev_origin,
+                });
+            }
+        }
+        ElementKind::Cccs {
+            n_pos,
+            n_neg,
+            vname,
+            gain,
+        } => {
+            let np = map_node(n_pos, hier, port_map, ctx);
+            let nn = map_node(n_neg, hier, port_map, ctx);
+            if let Some(g) = scope.eval_str(gain, &dev_origin, ctx.diags) {
+                ctx.devices.push(Device {
+                    name: dev_name,
+                    kind: DeviceKind::Cccs {
+                        n_pos: np,
+                        n_neg: nn,
+                        vsource_name: qualify_name(hier, vname),
+                        gain: g,
+                    },
+                    origin: dev_origin,
+                });
+            }
+        }
+        ElementKind::Vccs {
+            n_pos,
+            n_neg,
+            nc_pos,
+            nc_neg,
+            gm,
+        } => {
+            let np = map_node(n_pos, hier, port_map, ctx);
+            let nn = map_node(n_neg, hier, port_map, ctx);
+            let ncp = map_node(nc_pos, hier, port_map, ctx);
+            let ncn = map_node(nc_neg, hier, port_map, ctx);
+            if let Some(g) = scope.eval_str(gm, &dev_origin, ctx.diags) {
+                ctx.devices.push(Device {
+                    name: dev_name,
+                    kind: DeviceKind::Vccs {
+                        n_pos: np,
+                        n_neg: nn,
+                        nc_pos: ncp,
+                        nc_neg: ncn,
+                        gm: g,
+                    },
+                    origin: dev_origin,
+                });
+            }
+        }
+        ElementKind::FosterVccs {
+            n_pos,
+            n_neg,
+            nc_pos,
+            nc_neg,
+            k0,
+            k1,
+            pairs,
+        } => {
+            let np = map_node(n_pos, hier, port_map, ctx);
+            let nn = map_node(n_neg, hier, port_map, ctx);
+            let ncp = map_node(nc_pos, hier, port_map, ctx);
+            let ncn = map_node(nc_neg, hier, port_map, ctx);
+            let terms = pairs
+                .iter()
+                .map(|p| FosterTerm {
+                    res_re: p.res_re,
+                    res_im: p.res_im,
+                    pole_re: p.pole_re,
+                    pole_im: p.pole_im,
+                })
+                .collect();
+            ctx.devices.push(Device {
+                name: dev_name,
+                kind: DeviceKind::FosterVccs {
+                    n_pos: np,
+                    n_neg: nn,
+                    nc_pos: ncp,
+                    nc_neg: ncn,
+                    k0: *k0,
+                    k1: *k1,
+                    terms,
+                },
+                origin: dev_origin,
+            });
+        }
+        ElementKind::Ccvs {
+            n_pos,
+            n_neg,
+            vname,
+            rm,
+        } => {
+            let np = map_node(n_pos, hier, port_map, ctx);
+            let nn = map_node(n_neg, hier, port_map, ctx);
+            if let Some(r) = scope.eval_str(rm, &dev_origin, ctx.diags) {
+                ctx.devices.push(Device {
+                    name: dev_name,
+                    kind: DeviceKind::Ccvs {
+                        n_pos: np,
+                        n_neg: nn,
+                        vsource_name: qualify_name(hier, vname),
+                        rm: r,
+                    },
+                    origin: dev_origin,
+                });
+            }
+        }
+        ElementKind::TLine {
+            n1_pos,
+            n1_neg,
+            n2_pos,
+            n2_neg,
+            params,
+        } => {
+            let n1p = map_node(n1_pos, hier, port_map, ctx);
+            let n1n = map_node(n1_neg, hier, port_map, ctx);
+            let n2p = map_node(n2_pos, hier, port_map, ctx);
+            let n2n = map_node(n2_neg, hier, port_map, ctx);
+            let z0 = match find_kv(params, "z0").or_else(|| find_kv(params, "zo")) {
+                Some(s) => match scope.eval_str(s, &dev_origin, ctx.diags) {
+                    Some(v) => v,
+                    None => return,
+                },
+                None => {
+                    ctx.diags.push(Diagnostic::error(
+                        E_SYNTAX,
+                        format!("T-line '{}' requires Z0=<value>", card.name),
+                        dev_origin,
+                    ));
+                    return;
+                }
+            };
+            let td = match find_kv(params, "td") {
+                Some(s) => match scope.eval_str(s, &dev_origin, ctx.diags) {
+                    Some(v) => v,
+                    None => return,
+                },
+                None => {
+                    // Fallback: F and NL
+                    if let (Some(fs), Some(nls)) = (find_kv(params, "f"), find_kv(params, "nl")) {
+                        let f = scope.eval_str(fs, &dev_origin, ctx.diags).unwrap_or(1e9);
+                        let nl = scope.eval_str(nls, &dev_origin, ctx.diags).unwrap_or(0.25);
+                        nl / f
+                    } else {
+                        ctx.diags.push(Diagnostic::error(
+                            E_SYNTAX,
+                            format!("T-line '{}' requires TD=<value>", card.name),
+                            dev_origin,
+                        ));
+                        return;
+                    }
+                }
+            };
+            ctx.devices.push(Device {
+                name: dev_name,
+                kind: DeviceKind::IdealTLine {
+                    n1_pos: n1p,
+                    n1_neg: n1n,
+                    n2_pos: n2p,
+                    n2_neg: n2n,
+                    z0,
+                    td,
+                },
+                origin: dev_origin,
+            });
+        }
+        ElementKind::WLine { nodes, params } => {
+            elaborate_wline(
+                &dev_name,
+                nodes,
+                params,
+                hier,
+                port_map,
+                scope,
+                &dev_origin,
+                ctx,
+            );
+        }
+        ElementKind::SParam { nodes, params } => {
+            elaborate_sparam(
+                &dev_name,
+                nodes,
+                params,
+                hier,
+                port_map,
+                scope,
+                &dev_origin,
+                ctx,
+            );
+        }
+        ElementKind::Ibis { nodes, params } => {
+            elaborate_ibis(&dev_name, nodes, params, hier, port_map, &dev_origin, ctx);
+        }
+        ElementKind::Behavioral { .. } => {
+            ctx.diags.push(Diagnostic::error(
+                E_CAP_UNSUPPORTED,
+                format!("behavioral B source '{}' is not yet supported", card.name),
+                dev_origin,
+            ));
+        }
+        ElementKind::Port {
+            nodes,
+            params,
+            waveform,
+        } => {
+            let n_pos = map_node(&nodes[0], hier, port_map, ctx);
+            let n_neg = map_node(&nodes[1], hier, port_map, ctx);
+            let n_com = nodes.get(2).map(|n| map_node(n, hier, port_map, ctx));
+            let port_num = find_kv(params, "port")
+                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                .map(|v| v.round() as usize)
+                .unwrap_or(1);
+            let z0 = find_kv(params, "z0")
+                .or_else(|| find_kv(params, "zo"))
+                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                .unwrap_or(50.0);
+            let wf = match waveform {
+                Some(wf_ast) => {
+                    elaborate_waveform(wf_ast, scope, ctx.pat_defs, &dev_origin, ctx.diags)
+                }
+                None => None,
+            };
+            let ami_obj = find_kv(params, "ami_obj")
+                .map(|s| s.trim_matches(|c| c == '\'' || c == '"').to_string());
+            let ami_param = find_kv(params, "ami_param")
+                .map(|s| s.trim_matches(|c| c == '\'' || c == '"').to_string());
+            // Validate AMI files exist if specified
+            if let Some(ref obj) = ami_obj
+                && ExternalCache::resolve_existing_file(obj, &dev_origin, ctx.sources, ctx.search)
+                    .is_none()
+            {
+                ctx.diags.push(Diagnostic::error(
+                    E_FILE_NOT_FOUND,
+                    format!("AMI shared library '{obj}' not found"),
+                    dev_origin.clone(),
+                ));
+            }
+            if let Some(ref pfile) = ami_param
+                && ExternalCache::resolve_existing_file(pfile, &dev_origin, ctx.sources, ctx.search)
+                    .is_none()
+            {
+                ctx.diags.push(Diagnostic::error(
+                    E_FILE_NOT_FOUND,
+                    format!("AMI parameter file '{pfile}' not found"),
+                    dev_origin.clone(),
+                ));
+            }
+            ctx.devices.push(Device {
+                name: dev_name,
+                kind: DeviceKind::Port(PortDev {
+                    port_num,
+                    n_pos,
+                    n_neg,
+                    n_com,
+                    z0,
+                    waveform: wf,
+                    ami_obj,
+                    ami_param,
+                }),
+                origin: dev_origin,
+            });
+        }
+        ElementKind::SubcktInst {
+            nodes,
+            subckt,
+            params,
+        } => {
+            if depth > 32 {
+                ctx.diags.push(Diagnostic::error(
+                    E_UNDEF_SUBCKT,
+                    format!("subcircuit nesting depth exceeded at '{}'", card.name),
+                    dev_origin,
+                ));
+                return;
+            }
+            let sub_key = subckt.to_ascii_lowercase();
+            let Some(def) = ctx.subckts.get(&sub_key).cloned() else {
+                ctx.diags.push(Diagnostic::error(
+                    E_UNDEF_SUBCKT,
+                    format!(
+                        "undefined subcircuit '{subckt}' instantiated by '{}'",
+                        card.name
+                    ),
+                    dev_origin,
+                ));
+                return;
+            };
+            if nodes.len() != def.header.ports.len() {
+                ctx.diags.push(Diagnostic::error(
+                    E_PORT_MISMATCH,
+                    format!(
+                        "subcircuit '{}' expects {} port(s), instance '{}' passed {}",
+                        def.header.name,
+                        def.header.ports.len(),
+                        card.name,
+                        nodes.len()
+                    ),
+                    dev_origin,
+                ));
+                return;
+            }
+            let child_hier = qualify_name(hier, &card.name);
+            let mut child_port_map = HashMap::with_capacity(nodes.len());
+            for (formal, actual) in def.header.ports.iter().zip(nodes.iter()) {
+                let actual_id = map_node(actual, hier, port_map, ctx);
+                let formal_lower = formal.to_ascii_lowercase();
+                child_port_map.insert(formal_lower.clone(), actual_id);
+                ctx.nodes
+                    .add_alias(&format!("{child_hier}.{formal_lower}"), actual_id);
+            }
+
+            // Build child parameter scope: parent -> subckt header defaults -> body .PARAM -> instance overrides
+            let mut child_scope = scope.child();
+            let mut sub_defs: Vec<(ParamDef, Origin)> = def
+                .header
+                .params
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        ParamDef::Var {
+                            name: k.clone(),
+                            expr: v.clone(),
+                        },
+                        def.origin.clone(),
+                    )
+                })
+                .collect();
+            for s in &def.body {
+                if let StmtKind::Param(pdefs) = &s.kind {
+                    for pd in pdefs {
+                        sub_defs.push((pd.clone(), s.origin.clone()));
+                    }
+                }
+            }
+            for (k, v) in params {
+                // Evaluate instance overrides in caller scope first when possible
+                if let Some(val) = scope.eval_str(v, &dev_origin, ctx.diags) {
+                    child_scope.insert_val(k, val);
+                } else {
+                    sub_defs.push((
+                        ParamDef::Var {
+                            name: k.clone(),
+                            expr: v.clone(),
+                        },
+                        dev_origin.clone(),
+                    ));
+                }
+            }
+            // Filter out defaults overridden by instance
+            let inst_keys: HashSet<String> =
+                params.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+            sub_defs.retain(|(pd, _)| match pd {
+                ParamDef::Var { name, .. } => !inst_keys.contains(&name.to_ascii_lowercase()),
+                ParamDef::Func { .. } => true,
+            });
+            child_scope.define_batch(&sub_defs, ctx.diags);
+
+            for s in &def.body {
+                if let StmtKind::Element(child_card) = &s.kind {
+                    expand_element(
+                        child_card,
+                        &child_hier,
+                        Some(&child_port_map),
+                        &child_scope,
+                        &s.origin,
+                        depth + 1,
+                        ctx,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elaborate_sparam(
+    dev_name: &str,
+    nodes: &[String],
+    params: &[(String, String)],
+    hier: &str,
+    port_map: Option<&HashMap<String, NodeId>>,
+    scope: &ParamScope,
+    origin: &Origin,
+    ctx: &mut ExpandCtx<'_>,
+) {
+    // Merge model params with instance params (instance overrides model)
+    let mut merged: Vec<(String, String)> = Vec::new();
+    if let Some(mname) = find_kv(params, "mname") {
+        let mkey = mname
+            .trim_matches(|c| c == '\'' || c == '"')
+            .to_ascii_lowercase();
+        if let Some((mcard, _)) = ctx.models.get(&mkey) {
+            merged.extend(mcard.params.clone());
+        } else {
+            ctx.diags.push(Diagnostic::error(
+                E_UNDEF_MODEL,
+                format!("S element '{dev_name}' references undefined .MODEL '{mname}'"),
+                origin.clone(),
+            ));
+            return;
+        }
+    }
+    merged.extend(params.iter().cloned());
+
+    let Some(ts_file) = find_kv(&merged, "tstonefile") else {
+        ctx.diags.push(Diagnostic::error(
+            E_SYNTAX,
+            format!("S element '{dev_name}' requires TSTONEFILE=<path> (directly or via MNAME)"),
+            origin.clone(),
+        ));
+        return;
+    };
+
+    let Some(network) =
+        ctx.ext_cache
+            .load_touchstone(ts_file, origin, ctx.sources, ctx.search, ctx.diags)
+    else {
+        return;
+    };
+
+    let n_ports = network.num_ports;
+    let ports: Vec<(NodeId, NodeId)> = if nodes.len() == n_ports + 1 {
+        // Common reference node at the end
+        let ref_id = map_node(&nodes[n_ports], hier, port_map, ctx);
+        nodes[..n_ports]
+            .iter()
+            .map(|n| (map_node(n, hier, port_map, ctx), ref_id))
+            .collect()
+    } else if nodes.len() == 2 * n_ports {
+        // Explicit (p+, p-) per port
+        nodes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                (
+                    map_node(&c[0], hier, port_map, ctx),
+                    map_node(&c[1], hier, port_map, ctx),
+                )
+            })
+            .collect()
+    } else {
+        ctx.diags.push(Diagnostic::error(
+            E_TOUCHSTONE_PORTS,
+            format!(
+                "S element '{dev_name}' has {} node(s), but Touchstone '{ts_file}' has {n_ports} port(s) (expected {} with common ref or {} with per-port ref)",
+                nodes.len(),
+                n_ports + 1,
+                2 * n_ports
+            ),
+            origin.clone(),
+        ));
+        return;
+    };
+
+    let z0_override = find_kv(&merged, "z0")
+        .or_else(|| find_kv(&merged, "zo"))
+        .and_then(|s| scope.eval_str(s, origin, ctx.diags));
+
+    ctx.devices.push(Device {
+        name: dev_name.to_string(),
+        kind: DeviceKind::SParam(SParamDev {
+            ports,
+            network,
+            z0_override,
+        }),
+        origin: origin.clone(),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elaborate_ibis(
+    dev_name: &str,
+    nodes: &[String],
+    params: &[(String, String)],
+    hier: &str,
+    port_map: Option<&HashMap<String, NodeId>>,
+    origin: &Origin,
+    ctx: &mut ExpandCtx<'_>,
+) {
+    let Some(file_ref) = find_kv(params, "file") else {
+        ctx.diags.push(Diagnostic::error(
+            E_SYNTAX,
+            format!("IBIS B element '{dev_name}' missing FILE=<path>"),
+            origin.clone(),
+        ));
+        return;
+    };
+    let Some(model_ref) = find_kv(params, "model") else {
+        ctx.diags.push(Diagnostic::error(
+            E_SYNTAX,
+            format!("IBIS B element '{dev_name}' missing MODEL=<name>"),
+            origin.clone(),
+        ));
+        return;
+    };
+
+    let Some(ibis_file) =
+        ctx.ext_cache
+            .load_ibis(file_ref, origin, ctx.sources, ctx.search, ctx.diags)
+    else {
+        return;
+    };
+
+    let model_clean = model_ref.trim_matches(|c| c == '\'' || c == '"');
+    let Some(model) = ibis_file.find_model(model_clean).cloned() else {
+        ctx.diags.push(Diagnostic::error(
+            E_IBIS_MODEL_NOT_FOUND,
+            format!("IBIS model '{model_clean}' not found in '{file_ref}'"),
+            origin.clone(),
+        ));
+        return;
+    };
+
+    let corner = match find_kv(params, "typ")
+        .or_else(|| find_kv(params, "corner"))
+        .unwrap_or("typ")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "min" | "slow" => Corner::Min,
+        "max" | "fast" => Corner::Max,
+        _ => Corner::Typ,
+    };
+
+    let power_on = !matches!(
+        find_kv(params, "power")
+            .unwrap_or("on")
+            .to_ascii_lowercase()
+            .as_str(),
+        "off" | "0"
+    );
+
+    // Determine buffer kind from explicit BUFFER= or from IBIS Model_type
+    let kind = if let Some(b_spec) = find_kv(params, "buffer") {
+        match b_spec.to_ascii_lowercase().as_str() {
+            "1" | "input" => IbisBufferKind::Input,
+            "2" | "output" => IbisBufferKind::Output,
+            "3" | "i/o" | "io" => IbisBufferKind::Io,
+            "4" | "3-state" | "tristate" => IbisBufferKind::ThreeState,
+            "5" | "open_drain" | "open_sink" => IbisBufferKind::OpenDrain,
+            "6" | "open_source" => IbisBufferKind::OpenSource,
+            "7" | "terminator" => IbisBufferKind::Terminator,
+            other => {
+                ctx.diags.push(Diagnostic::error(
+                    E_IBIS_TERMINALS,
+                    format!("unknown BUFFER='{other}' on IBIS element '{dev_name}'"),
+                    origin.clone(),
+                ));
+                return;
+            }
+        }
+    } else {
+        match model.model_type {
+            ModelType::Input | ModelType::InputEcl => IbisBufferKind::Input,
+            ModelType::Output | ModelType::OutputEcl => IbisBufferKind::Output,
+            ModelType::Io
+            | ModelType::IoEcl
+            | ModelType::IoOpenDrain
+            | ModelType::IoOpenSink
+            | ModelType::IoOpenSource => IbisBufferKind::Io,
+            ModelType::ThreeState => IbisBufferKind::ThreeState,
+            ModelType::OpenDrain | ModelType::OpenSink => IbisBufferKind::OpenDrain,
+            ModelType::OpenSource => IbisBufferKind::OpenSource,
+            ModelType::Terminator => IbisBufferKind::Terminator,
+            _ => IbisBufferKind::Output,
+        }
+    };
+
+    let nids: Vec<NodeId> = nodes
+        .iter()
+        .map(|n| map_node(n, hier, port_map, ctx))
+        .collect();
+
+    let terminals = match kind {
+        IbisBufferKind::Input => match nids.len() {
+            4 => IbisTerminals {
+                nd_pu: None,
+                nd_pd: None,
+                nd_pc: Some(nids[0]),
+                nd_gc: Some(nids[1]),
+                nd_pad: nids[2],
+                nd_in: None,
+                nd_en: None,
+                nd_out_of_in: Some(nids[3]),
+            },
+            2 => IbisTerminals {
+                nd_pu: None,
+                nd_pd: None,
+                nd_pc: None,
+                nd_gc: None,
+                nd_pad: nids[0],
+                nd_in: None,
+                nd_en: None,
+                nd_out_of_in: Some(nids[1]),
+            },
+            _ => {
+                ctx.diags.push(Diagnostic::error(
+                    E_IBIS_TERMINALS,
+                    format!(
+                        "IBIS Input buffer '{dev_name}' expects 4 terminals (nd_pc nd_gc pad out_of_in) or 2 terminals, got {}",
+                        nids.len()
+                    ),
+                    origin.clone(),
+                ));
+                return;
+            }
+        },
+        IbisBufferKind::Terminator => match nids.len() {
+            3 | 4 => IbisTerminals {
+                nd_pu: None,
+                nd_pd: None,
+                nd_pc: Some(nids[0]),
+                nd_gc: Some(nids[1]),
+                nd_pad: nids[2],
+                nd_in: None,
+                nd_en: None,
+                nd_out_of_in: nids.get(3).copied(),
+            },
+            _ => {
+                ctx.diags.push(Diagnostic::error(
+                    E_IBIS_TERMINALS,
+                    format!(
+                        "IBIS Terminator '{dev_name}' expects 3 or 4 terminals, got {}",
+                        nids.len()
+                    ),
+                    origin.clone(),
+                ));
+                return;
+            }
+        },
+        IbisBufferKind::Output | IbisBufferKind::OpenDrain | IbisBufferKind::OpenSource => {
+            match nids.len() {
+                4 => IbisTerminals {
+                    nd_pu: Some(nids[0]),
+                    nd_pd: Some(nids[1]),
+                    nd_pc: Some(nids[0]),
+                    nd_gc: Some(nids[1]),
+                    nd_pad: nids[2],
+                    nd_in: Some(nids[3]),
+                    nd_en: None,
+                    nd_out_of_in: None,
+                },
+                6 => IbisTerminals {
+                    nd_pu: Some(nids[0]),
+                    nd_pd: Some(nids[1]),
+                    nd_pad: nids[2],
+                    nd_in: Some(nids[3]),
+                    nd_pc: Some(nids[4]),
+                    nd_gc: Some(nids[5]),
+                    nd_en: None,
+                    nd_out_of_in: None,
+                },
+                _ => {
+                    ctx.diags.push(Diagnostic::error(
+                        E_IBIS_TERMINALS,
+                        format!(
+                            "IBIS Output buffer '{dev_name}' expects 4 terminals (nd_pu nd_pd pad in) or 6 terminals, got {}",
+                            nids.len()
+                        ),
+                        origin.clone(),
+                    ));
+                    return;
+                }
+            }
+        }
+        IbisBufferKind::ThreeState => match nids.len() {
+            5 => IbisTerminals {
+                nd_pu: Some(nids[0]),
+                nd_pd: Some(nids[1]),
+                nd_pc: Some(nids[0]),
+                nd_gc: Some(nids[1]),
+                nd_pad: nids[2],
+                nd_in: Some(nids[3]),
+                nd_en: Some(nids[4]),
+                nd_out_of_in: None,
+            },
+            6 => IbisTerminals {
+                nd_pu: Some(nids[0]),
+                nd_pd: Some(nids[1]),
+                nd_pc: Some(nids[0]),
+                nd_gc: Some(nids[1]),
+                nd_pad: nids[2],
+                nd_in: Some(nids[3]),
+                nd_en: Some(nids[4]),
+                nd_out_of_in: Some(nids[5]),
+            },
+            7 => IbisTerminals {
+                nd_pu: Some(nids[0]),
+                nd_pd: Some(nids[1]),
+                nd_pad: nids[2],
+                nd_in: Some(nids[3]),
+                nd_en: Some(nids[4]),
+                nd_pc: Some(nids[5]),
+                nd_gc: Some(nids[6]),
+                nd_out_of_in: None,
+            },
+            _ => {
+                ctx.diags.push(Diagnostic::error(
+                    E_IBIS_TERMINALS,
+                    format!(
+                        "IBIS 3-state buffer '{dev_name}' expects 5, 6, or 7 terminals, got {}",
+                        nids.len()
+                    ),
+                    origin.clone(),
+                ));
+                return;
+            }
+        },
+        IbisBufferKind::Io => match nids.len() {
+            6 => IbisTerminals {
+                nd_pu: Some(nids[0]),
+                nd_pd: Some(nids[1]),
+                nd_pc: Some(nids[0]),
+                nd_gc: Some(nids[1]),
+                nd_pad: nids[2],
+                nd_in: Some(nids[3]),
+                nd_en: Some(nids[4]),
+                nd_out_of_in: Some(nids[5]),
+            },
+            8 => IbisTerminals {
+                nd_pu: Some(nids[0]),
+                nd_pd: Some(nids[1]),
+                nd_pad: nids[2],
+                nd_in: Some(nids[3]),
+                nd_en: Some(nids[4]),
+                nd_out_of_in: Some(nids[5]),
+                nd_pc: Some(nids[6]),
+                nd_gc: Some(nids[7]),
+            },
+            _ => {
+                ctx.diags.push(Diagnostic::error(
+                    E_IBIS_TERMINALS,
+                    format!(
+                        "IBIS I/O buffer '{dev_name}' expects 6 terminals (nd_pu nd_pd pad in en out_of_in) or 8 terminals, got {}",
+                        nids.len()
+                    ),
+                    origin.clone(),
+                ));
+                return;
+            }
+        },
+    };
+
+    let v_diags = sisim_ibis::validate_model(&model, corner, origin);
+    ctx.diags.extend(v_diags);
+
+    let package_rlc = if matches!(
+        find_kv(params, "package")
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("on" | "1" | "2" | "3")
+    ) {
+        ibis_file.components.first().map(|c| {
+            (
+                c.package.r_pkg.get(corner).unwrap_or(0.0),
+                c.package.l_pkg.get(corner).unwrap_or(0.0),
+                c.package.c_pkg.get(corner).unwrap_or(0.0),
+            )
+        })
+    } else {
+        None
+    };
+
+    ctx.devices.push(Device {
+        name: dev_name.to_string(),
+        kind: DeviceKind::IbisBuffer(IbisBufferDev {
+            kind,
+            terminals,
+            model: Arc::new(model),
+            corner,
+            power_on,
+            package_rlc,
+        }),
+        origin: origin.clone(),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elaborate_wline(
+    dev_name: &str,
+    nodes: &[String],
+    params: &[(String, String)],
+    hier: &str,
+    port_map: Option<&HashMap<String, NodeId>>,
+    scope: &ParamScope,
+    origin: &Origin,
+    ctx: &mut ExpandCtx<'_>,
+) {
+    let mut merged: Vec<(String, String)> = Vec::new();
+    if let Some(mname) = find_kv(params, "rlgcmodel").or_else(|| find_kv(params, "mname")) {
+        let mkey = mname
+            .trim_matches(|c| c == '\'' || c == '"')
+            .to_ascii_lowercase();
+        if let Some((mcard, _)) = ctx.models.get(&mkey) {
+            merged.extend(mcard.params.clone());
+        } else {
+            ctx.diags.push(Diagnostic::error(
+                E_UNDEF_MODEL,
+                format!("W-line '{dev_name}' references undefined .MODEL '{mname}'"),
+                origin.clone(),
+            ));
+            return;
+        }
+    }
+    merged.extend(params.iter().cloned());
+
+    let n_lines = find_kv(&merged, "n")
+        .and_then(|s| scope.eval_str(s, origin, ctx.diags))
+        .map(|v| v.round() as usize)
+        .unwrap_or_else(|| nodes.len().saturating_sub(2) / 2);
+
+    if n_lines == 0 || nodes.len() != 2 * (n_lines + 1) {
+        ctx.diags.push(Diagnostic::error(
+            E_ELEMENT_NODES,
+            format!(
+                "W-line '{dev_name}' with N={n_lines} expects {} nodes (left signals, left ref, right signals, right ref), got {}",
+                2 * (n_lines + 1),
+                nodes.len()
+            ),
+            origin.clone(),
+        ));
+        return;
+    }
+
+    let length = find_kv(&merged, "l")
+        .or_else(|| find_kv(&merged, "len"))
+        .and_then(|s| scope.eval_str(s, origin, ctx.diags))
+        .unwrap_or(1.0);
+
+    let parse_sym_mat = |key: &str, default_val: f64| -> Vec<f64> {
+        let mut mat = vec![0.0_f64; n_lines * n_lines];
+        if let Some(raw) = find_kv(&merged, key) {
+            let cleaned = raw
+                .trim()
+                .trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']');
+            let nums: Vec<f64> = cleaned
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| sisim_expr::parse_number(s).ok())
+                .collect();
+            if nums.len() == n_lines * (n_lines + 1) / 2 {
+                // Lower-triangular symmetric matrix (HSPICE W-element convention)
+                let mut k = 0;
+                for r in 0..n_lines {
+                    for c in 0..=r {
+                        mat[r * n_lines + c] = nums[k];
+                        mat[c * n_lines + r] = nums[k];
+                        k += 1;
+                    }
+                }
+            } else if nums.len() == n_lines * n_lines {
+                mat.copy_from_slice(&nums);
+            } else if nums.len() == 1 {
+                for i in 0..n_lines {
+                    mat[i * n_lines + i] = nums[0];
+                }
+            }
+        } else {
+            for i in 0..n_lines {
+                mat[i * n_lines + i] = default_val;
+            }
+        }
+        mat
+    };
+
+    let r0 = parse_sym_mat("r0", 0.0);
+    let l0 = parse_sym_mat("l0", 300e-9);
+    let g0 = parse_sym_mat("g0", 0.0);
+    let c0 = parse_sym_mat("c0", 120e-12);
+    let rs = find_kv(&merged, "rs").map(|_| parse_sym_mat("rs", 0.0));
+    let gd = find_kv(&merged, "gd").map(|_| parse_sym_mat("gd", 0.0));
+
+    let left_nodes = nodes[..n_lines]
+        .iter()
+        .map(|n| map_node(n, hier, port_map, ctx))
+        .collect();
+    let left_ref = map_node(&nodes[n_lines], hier, port_map, ctx);
+    let right_nodes = nodes[n_lines + 1..2 * n_lines + 1]
+        .iter()
+        .map(|n| map_node(n, hier, port_map, ctx))
+        .collect();
+    let right_ref = map_node(&nodes[2 * n_lines + 1], hier, port_map, ctx);
+
+    ctx.devices.push(Device {
+        name: dev_name.to_string(),
+        kind: DeviceKind::RlgcLine(RlgcLineDev {
+            n_lines,
+            left_nodes,
+            left_ref,
+            right_nodes,
+            right_ref,
+            length,
+            r0,
+            l0,
+            g0,
+            c0,
+            rs,
+            gd,
+        }),
+        origin: origin.clone(),
+    });
+}

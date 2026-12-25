@@ -1,0 +1,6 @@
+netlist = "pat_b.sp"
+description = "PAT B-group RC-loaded T-line (dual-backend <= 5mV)"
+
+[[checks]]
+kind = "dual_backend"
+tol_v = 5e-3

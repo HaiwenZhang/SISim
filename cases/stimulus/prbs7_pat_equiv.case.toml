@@ -1,0 +1,7 @@
+netlist = "prbs7_a.sp"
+description = "PRBS7 LFSR and 127-bit PAT B-string produce identical waveforms"
+
+[[checks]]
+kind = "file_equivalence"
+other_netlist = "prbs7_as_pat.sp"
+tol_v = 1e-9

@@ -1,0 +1,4 @@
+netlist = "unknown_dot.sp"
+expect = "error"
+error_code = "E0203"
+description = "Unknown dot command produces E0203 (never silently ignored)"

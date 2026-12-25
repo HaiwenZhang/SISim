@@ -1,0 +1,19 @@
+[package]
+name = "sisim-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "spice-si"
+path = "src/main.rs"
+
+[dependencies]
+sisim.workspace = true
+sisim-source.workspace = true
+sisim-wave.workspace = true
+sisim-ir.workspace = true
+clap.workspace = true

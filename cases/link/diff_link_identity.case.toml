@@ -1,0 +1,24 @@
+netlist = "diff_link_identity.sp"
+description = "Differential IBIS + 4-port Touchstone: verifies V(rx_p,rx_n) and par('v(rx_p)-v(rx_n)') == V(rx_p) - V(rx_n)"
+
+[[checks]]
+kind = "diff_identity"
+pos = "v(rx_p)"
+neg = "v(rx_n)"
+diff = "v(rx_p,rx_n)"
+tol_v = 1e-12
+
+[[checks]]
+kind = "diff_identity"
+pos = "v(rx_p)"
+neg = "v(rx_n)"
+diff = "v_diff"
+tol_v = 1e-12
+
+[[checks]]
+kind = "min_swing"
+probe = "v(rx_p,rx_n)"
+min_swing = 0.6
+
+[[checks]]
+kind = "ngspice_raw_load"

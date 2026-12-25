@@ -1,0 +1,20 @@
+netlist = "s2p_non_reciprocal.sp"
+description = "Non-reciprocal 2-port Touchstone preserves 21_12 order (S21=0.8 -> 0.4V vs S12=0.2 -> 0.1V)"
+
+[[checks]]
+kind = "at_time"
+probe = "v(f2)"
+t = 1.2e-9
+expected = 0.4
+tol = 5e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(r1)"
+t = 1.2e-9
+expected = 0.1
+tol = 5e-3
+
+[[checks]]
+kind = "dual_backend"
+tol_v = 5e-3

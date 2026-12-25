@@ -1,0 +1,19 @@
+[package]
+name = "sisim-engine"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0 AND BSD-3-Clause"
+
+[lints]
+workspace = true
+
+[dependencies]
+sisim-source.workspace = true
+sisim-wave.workspace = true
+sisim-linalg.workspace = true
+sisim-touchstone.workspace = true
+sisim-ibis.workspace = true
+sisim-ir.workspace = true
+sisim-fit.workspace = true
+rayon.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,4 @@
+netlist = "floating_node.sp"
+expect = "error"
+error_code = "E0601"
+description = "Floating DC node produces singular matrix diagnostic E0601"

@@ -1,0 +1,4 @@
+netlist = "pat_bad_rb.sp"
+expect = "error"
+error_code = "E0208"
+description = "PAT RB out of range produces E0208"

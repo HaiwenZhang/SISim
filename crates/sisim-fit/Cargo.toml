@@ -1,0 +1,14 @@
+[package]
+name = "sisim-fit"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0 AND BSD-3-Clause"
+
+[lints]
+workspace = true
+
+[dependencies]
+sisim-touchstone.workspace = true
+sisim-linalg.workspace = true
+rayon.workspace = true
+thiserror.workspace = true

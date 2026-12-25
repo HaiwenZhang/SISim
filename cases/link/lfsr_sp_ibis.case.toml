@@ -1,0 +1,13 @@
+netlist = "lfsr_sp_ibis.sp"
+description = "Joint link 2/6: LFSR + .sp subcircuit + IBIS IO/RX"
+
+[[checks]]
+kind = "bounds"
+probe = "v(rx_pad)"
+min = -0.2
+max = 0.8
+
+[[checks]]
+kind = "min_swing"
+probe = "v(rx_pad)"
+min_swing = 0.35

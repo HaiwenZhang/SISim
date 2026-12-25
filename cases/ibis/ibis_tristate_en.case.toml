@@ -1,0 +1,16 @@
+netlist = "ibis_tristate_en.sp"
+description = "IBIS 3-state buffer: drives high (0.9V) when enabled, relaxes to 0.5V bias when disabled"
+
+[[checks]]
+kind = "at_time"
+probe = "v(pad)"
+t = 0.2e-9
+expected = 0.9
+tol = 5e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(pad)"
+t = 1.2e-9
+expected = 0.5
+tol = 5e-3

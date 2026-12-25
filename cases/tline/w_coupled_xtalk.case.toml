@@ -1,0 +1,31 @@
+netlist = "w_coupled_xtalk.sp"
+description = "Coupled 2-line W RLGC transmission line propagation + NEXT/FEXT crosstalk"
+
+[[checks]]
+kind = "at_time"
+probe = "v(agg_rx)"
+t = 1.5e-9
+expected = 0.49
+tol = 3e-2
+
+[[checks]]
+kind = "min_swing"
+probe = "v(vic_tx)"
+min_swing = 0.02
+
+[[checks]]
+kind = "min_swing"
+probe = "v(vic_rx)"
+min_swing = 0.005
+
+[[checks]]
+kind = "bounds"
+probe = "v(agg_rx)"
+min = -0.1
+max = 0.65
+
+[[checks]]
+kind = "bounds"
+probe = "v(vic_tx)"
+min = -0.15
+max = 0.25

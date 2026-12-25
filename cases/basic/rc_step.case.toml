@@ -1,0 +1,19 @@
+netlist = "rc_step.sp"
+description = "RC ramp-step analytic response (tau = 500ps) + dual-backend + raw load"
+
+[[checks]]
+kind = "analytic_rc_step"
+probe = "v(out)"
+v_init = 0.0
+v_final = 1.0
+tau = 5e-10
+t_start = 5e-10
+tr = 1e-11
+tol = 1e-3
+
+[[checks]]
+kind = "dual_backend"
+tol_v = 2e-3
+
+[[checks]]
+kind = "ngspice_raw_load"

@@ -1,0 +1,18 @@
+[package]
+name = "sisim-elab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sisim-source.workspace = true
+sisim-expr.workspace = true
+sisim-netlist.workspace = true
+sisim-touchstone.workspace = true
+sisim-ibis.workspace = true
+sisim-ir.workspace = true
+rayon.workspace = true
+thiserror.workspace = true

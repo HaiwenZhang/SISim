@@ -1,0 +1,4 @@
+netlist = "stateye_cap.sp"
+expect = "error"
+error_code = "E0502"
+description = ".STATEYE produces explicit M4 capability diagnostic E0502"

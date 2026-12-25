@@ -1,0 +1,258 @@
+# HSPICE Compatibility Matrix (Baseline: HSPICE B-2008.09 + SI Extensions)
+# Status values: "none" | "partial" | "done"
+
+[meta]
+target_hspice_version = "B-2008.09"
+updated = "2026-12-25"
+
+[[items]]
+id = "lex.title"
+category = "lexical"
+description = "Top-level first line title card"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "lex.comments"
+category = "lexical"
+description = "Full-line (*) and inline ($) comments outside quotes"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "lex.continuation"
+category = "lexical"
+description = "Leading '+' line continuation"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "lex.suffixes"
+category = "lexical"
+description = "Engineering suffixes (T, G, MEG/X, K, M=milli, MIL, U, N, P, F, A) and trailing units"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "lex.include"
+category = "lexical"
+description = ".INCLUDE / .INC relative file inclusion with cycle detection"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "lex.lib"
+category = "lexical"
+description = ".LIB / .ENDL library section inclusion"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "partial"
+
+[[items]]
+id = "param.expr"
+category = "hierarchy"
+description = ".PARAM, quoted/braced expressions, builtins, scoped resolution"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "hier.subckt"
+category = "hierarchy"
+description = ".SUBCKT / .ENDS, X instantiation, nested hierarchy, redefsub"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "hier.global"
+category = "hierarchy"
+description = ".GLOBAL shared nodes"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.rlc"
+category = "devices"
+description = "R, L, C passive elements (with optional noise=0)"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.mutual"
+category = "devices"
+description = "K mutual inductance coupling"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.sources"
+category = "devices"
+description = "V and I independent sources (DC, PULSE, PWL, SIN, EXP)"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.lfsr"
+category = "devices"
+description = "LFSR PRBS source (parenthesized & unparenthesized, taps, rout)"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.pat"
+category = "devices"
+description = "PAT / .PAT pattern source (0/1/M/Z, R, RB, named refs)"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.controlled"
+category = "devices"
+description = "E, F, G, H linear controlled sources"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.foster"
+category = "si"
+description = "G... FOSTER pole-residue VCCS macromodel"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.tline"
+category = "si"
+description = "T lossless transmission line (Z0, TD)"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.wline"
+category = "si"
+description = "W coupled/lossy RLGC transmission line"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.sparam"
+category = "si"
+description = "S multiport Touchstone element (direct TSTONEFILE, .MODEL MNAME, FastVF + passivity + SPICE macromodel synthesis)"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.ibis"
+category = "si"
+description = "B IBIS buffer element (Input, Output, I/O, 3-state, Open_drain, POWER=ON/OFF, [Add Submodel]/[Submodel] ODT)"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "elem.port"
+category = "si"
+description = "P 2-terminal and 3-terminal RF/SI port element (with AMI attributes)"
+parse = "done"
+elab = "done"
+exec = "partial"
+verified = "partial"
+
+[[items]]
+id = "analysis.op"
+category = "analysis"
+description = ".OP DC operating point"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "analysis.tran"
+category = "analysis"
+description = ".TRAN transient analysis with breakpoints and LTE step control"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "analysis.alter"
+category = "analysis"
+description = ".ALTER multi-run netlist variants"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "partial"
+
+[[items]]
+id = "analysis.stateye"
+category = "analysis"
+description = ".STATEYE statistical eye & IBIS-AMI analysis (parsed & elaborated; exec capability-gated)"
+parse = "done"
+elab = "done"
+exec = "none"
+verified = "none"
+
+[[items]]
+id = "option.core"
+category = "control"
+description = ".OPTION (POST, PROBE, GSHUNT, GMIN, RELTOL, ABSTOL, METHOD, REDEFSUB, SEARCH, etc.)"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "output.probe"
+category = "output"
+description = ".PROBE TRAN V(n), V(a,b), hierarchical nodes, and alias=par('expr')"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
+id = "output.print_measure"
+category = "output"
+description = ".PRINT and .MEASURE statements"
+parse = "done"
+elab = "partial"
+exec = "none"
+verified = "none"

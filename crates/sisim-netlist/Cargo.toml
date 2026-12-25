@@ -1,0 +1,13 @@
+[package]
+name = "sisim-netlist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sisim-source.workspace = true
+sisim-expr.workspace = true
+thiserror.workspace = true

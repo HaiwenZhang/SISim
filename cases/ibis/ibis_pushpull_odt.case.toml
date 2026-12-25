@@ -1,0 +1,33 @@
+netlist = "ibis_pushpull_odt.sp"
+description = "IBIS Output driver + [Add Submodel] 50-ohm ODT Input receiver (DCOP + V-T + digital threshold)"
+
+[[checks]]
+kind = "at_time"
+probe = "v(rx_pad)"
+t = 0.2e-9
+expected = 0.0
+tol = 1e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(rx_pad)"
+t = 1.5e-9
+expected = 0.5
+tol = 5e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(rx_dig)"
+t = 1.5e-9
+expected = 1.0
+tol = 1e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(rx_pad)"
+t = 2.4e-9
+expected = 0.0
+tol = 5e-3
+
+[[checks]]
+kind = "ngspice_raw_load"

@@ -1,0 +1,20 @@
+netlist = "pat_single_shot.sp"
+description = "PAT single-shot (R=0) does not wrap after 4th bit"
+
+[[checks]]
+kind = "at_time"
+probe = "v(src)"
+t = 4.5e-9
+expected = 1.0
+tol = 1e-6
+
+[[checks]]
+kind = "at_time"
+probe = "v(src)"
+t = 6.5e-9
+expected = 1.0
+tol = 1e-6
+
+[[checks]]
+kind = "dual_backend"
+tol_v = 1e-3

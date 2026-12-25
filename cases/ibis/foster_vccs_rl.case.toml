@@ -1,0 +1,23 @@
+netlist = "foster_vccs_rl.sp"
+description = "HSPICE G... FOSTER factor-of-2 real-pole VCCS matches exact RL network in DC and TRAN"
+
+[[checks]]
+kind = "at_time"
+probe = "v(n_fos)"
+t = 1.2e-9
+expected = 0.5
+tol = 2e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(n_ref)"
+t = 1.2e-9
+expected = 0.5
+tol = 2e-3
+
+[[checks]]
+kind = "at_time"
+probe = "v(n_fos)"
+t = 0.25e-9
+expected = 0.727
+tol = 1.5e-2

@@ -1,0 +1,11 @@
+netlist = "prbs7_b.sp"
+description = "PRBS7 LFSR B-group RC-loaded T-line (dual-backend <= 5mV + step halving <= 2mV)"
+
+[[checks]]
+kind = "dual_backend"
+tol_v = 5e-3
+
+[[checks]]
+kind = "step_halving"
+fine_netlist = "prbs7_b_fine.sp"
+tol_v = 2e-3
