@@ -14,6 +14,7 @@ sisim-expr.workspace = true
 sisim-netlist.workspace = true
 sisim-touchstone.workspace = true
 sisim-ibis.workspace = true
+sisim-field2d.workspace = true
 sisim-ir.workspace = true
 rayon.workspace = true
 thiserror.workspace = true

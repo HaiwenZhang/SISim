@@ -1,8 +1,18 @@
 # SISim 对标 PrimeSim HSPICE SI 未完成功能清单与技术攻关路线图
 
-> **日期**：2026-12-25  
+> **日期**：2026-12-25（**2026-12-26 更新：全部 P0–P3 共 12 项模块均已完成开发、测试与回归验收**）  
 > **对标基准**：PrimeSim HSPICE `X-2025.06` Signal Integrity User Guide（14 章全量审计）及 39 个真实 SI 验证案例  
-> **目的**：系统梳理 `SISim`（Rust 版 SI 专用 SPICE 仿真器）尚未完成的模块与特性，明确每一项究竟应**参考开源项目**、**研读学术论文/行业标准**，还是**查阅技术文章/应用笔记**，并给出可落地的分阶段架构方案与量化验收标准。
+> **状态**：**ALL COMPLETE**（17-crate 工作区 + `xtask`；40/40 回归用例通过；39/39 真实 SI 网表 `spice-si check` 通过；35/35 `.tran` 全量与 4/4 `ami/` `.STATEYE` 对标 HSPICE 完成）
+
+### 完成进度总览（2026-12-26）
+
+| 里程碑 | 覆盖模块 | 状态 | 关键落位 |
+| :--- | :--- | :---: | :--- |
+| **Baseline + P0-1 / P0-3** | `R=/L=/C=` 键值语法、IBIS 精度校准、Rayon `--mt` 多核加速、35/35 `.tran` 全量 `.tr0` 对标 | **DONE** | `sisim-netlist`, `sisim-elab`, `sisim-engine`, `sisim-fit` |
+| **Milestone 1 (P0-2, P3-1)** | `.MEASURE`（`TRAN/AC/STATEYE`）& `.PRINT`、`.AC` 小信号扫描 & `.LIN` 多端口 S/Y/Z 提取与 Touchstone 导出 | **DONE** | `sisim-wave/measure.rs`, `sisim-elab/measure.rs`, `sisim-engine/ac.rs` |
+| **Milestone 2 (P1-1, P1-2, P1-3)** | `.STATEYE` 统计与码流眼图（`DDP` 串扰、抖动卷积、BER 等高线、`printSte/data_map`）、隔离进程 `sisim-ami-worker` + `.ami` 解析 + `amicheck`、`P` 端口 FFE/DFE | **DONE** | `sisim-ami-worker`, `sisim-ibis/ami.rs`, `sisim-wave/stateye.rs`, `sisim-engine/{ami_client,stateye}.rs` |
+| **Milestone 3 (P2-1, P2-2, P2-3)** | IEEE 370 `sparam-quality` / 2N 端口去嵌 `DEEMBED` / 延迟提取 DVF `DELAYHANDLE`、色散 `W` 线 Redheffer `S_W(jω)` 频/时域引擎 + `TABLEMODEL`、IBIS 5.0+ `[ISSO PU/PD]`/`[Composite Current]`/`[Diff Pin]`/`rm_dly/rm_tail` | **DONE** | `sisim-fit/{quality,delay_vf}.rs`, `sisim-touchstone/deembed.rs`, `sisim-engine/{tline_w,sparam,ibis_buffer}.rs` |
+| **Milestone 4 (P3-2, P3-3)** | 系统级 `.IBIS`/`.PKG`/`.EBD`/`.ICM` 解析与展开、净室 Apache-2.0 2D 截面 BEM/MoM 电磁场求解器（`.MATERIAL`/`.SHAPE`/`.LAYERSTACK`/`.FSOPTIONS`/`MODELTYPE=FieldSolver`） | **DONE** | `sisim-ibis/{pkg,ebd,icm}.rs`, `sisim-elab/system_ibis.rs`, `crates/sisim-field2d/` |
 
 ---
 

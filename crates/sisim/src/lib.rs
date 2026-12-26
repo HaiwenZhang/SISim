@@ -1225,4 +1225,191 @@ pub unsafe extern "C" fn AMI_Close(_ami_memory: *mut c_void) -> c_long {
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn milestone4_field2d_solver_and_system_ibis_pkg_ebd_icm() {
+        let tmp_dir = std::env::temp_dir().join(format!("sisim_m4_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let out_dir = tmp_dir.join("out");
+
+        // 1. 2D Field Solver (.MATERIAL / .SHAPE / .LAYERSTACK / .FSOPTIONS / W MODELTYPE=FieldSolver)
+        //    50-Ohm symmetric stripline: b = 400 um, er = 4.0, w = 135 um, t = 35 um, length = 0.1 m (Td = 667 ps)
+        let rlgc_out = out_dir.join("stripline_fs.rlgc");
+        let _ = fs::create_dir_all(&out_dir);
+        let fs_deck = tmp_dir.join("field2d_stripline.sp");
+        fs::write(
+            &fs_deck,
+            format!(
+                "* 2D FieldSolver stripline end-to-end test\n\
+                 .material copper METAL CONDUCTIVITY=5.8e7 ROUGHNESS=0.4u\n\
+                 .material fr4 DIELECTRIC DIELECTRIC=4.0 LOSSTANGENT=0.015\n\
+                 .shape trace_rect RECTANGLE WIDTH=135u HEIGHT=35u\n\
+                 .layerstack sl_stack STACK=(copper, 35u) STACK=(fr4, 400u) STACK=(copper, 35u)\n\
+                 .fsoptions fs_hi ACCURACY=MEDIUM MAXFREQ=20g\n\
+                 .model sl_mod W MODELTYPE=FieldSolver N=1 LAYERSTACK=sl_stack FSOPTIONS=fs_hi CONDUCTOR=(SHAPE=trace_rect, MATERIAL=copper, ORIGIN=(0, 217.5u)) RLGCFILE='{}'\n\
+                 V1 src 0 PWL(0 0 100p 0 150p 1.0 3n 1.0)\n\
+                 Rs src n1 50\n\
+                 W1 n1 0 n2 0 N=1 L=0.1 RLGCMODEL=sl_mod\n\
+                 Rl n2 0 50\n\
+                 .tran 10p 2.0n\n\
+                 .measure tran t_arr WHEN v(n2)=0.25 RISE=1\n\
+                 .measure tran v_end FIND v(n2) AT=1.9n\n\
+                 .end\n",
+                rlgc_out.display()
+            ),
+        )
+        .unwrap();
+        let res_fs = run_netlist(
+            &fs_deck,
+            &RunConfig {
+                out_dir: Some(out_dir.join("fs")),
+                threads: 2,
+                ..RunConfig::default()
+            },
+        )
+        .expect("FieldSolver W-line TRAN should succeed");
+        let t_arr = res_fs.measurements[0]
+            .iter()
+            .find(|r| r.name == "t_arr")
+            .and_then(|r| r.value)
+            .expect("t_arr");
+        let v_end = res_fs.measurements[0]
+            .iter()
+            .find(|r| r.name == "v_end")
+            .and_then(|r| r.value)
+            .expect("v_end");
+        // Expected arrival ~ 125 ps + 667 ps = 792 ps; DC voltage ~ 0.49 V
+        assert!(
+            (t_arr - 792e-12).abs() < 80e-12,
+            "expected FieldSolver stripline t_arr ~ 792 ps, got {t_arr}"
+        );
+        assert!(
+            v_end > 0.45 && v_end < 0.52,
+            "expected matched stripline v_end ~ 0.49 V, got {v_end}"
+        );
+        assert!(
+            rlgc_out.exists(),
+            "expected RLGCFILE export from FieldSolver"
+        );
+
+        // 2. System-level .PKG, .EBD, .ICM, and .IBIS cards elaborated & simulated cleanly
+        let pkg_file = tmp_dir.join("test.pkg");
+        fs::write(
+            &pkg_file,
+            "[Define Package Model] PKG1\n\
+             [Number of Pins] 1\n\
+             [Pin Numbers]\n\
+             A1\n\
+             [Model Data]\n\
+             [Resistance Matrix] Full_matrix\n\
+             [Row] A1\n\
+             0.2\n\
+             [Inductance Matrix] Full_matrix\n\
+             [Row] A1\n\
+             1.0n\n\
+             [Capacitance Matrix] Full_matrix\n\
+             [Row] A1\n\
+             0.4p\n\
+             [End Model Data]\n\
+             [End Package Model]\n",
+        )
+        .unwrap();
+        let ebd_file = tmp_dir.join("test.ebd");
+        fs::write(
+            &ebd_file,
+            "[Begin Board Description] BRD1\n\
+             [Pin List] signal_name\n\
+             J1 SIG0\n\
+             [Path Description] SIG0_PATH\n\
+             Pin J1\n\
+             Len=0 R=0.5 L=0.5n C=0.2p /\n\
+             Node U1.A1\n\
+             [End Board Description]\n",
+        )
+        .unwrap();
+        let icm_file = tmp_dir.join("test.icm");
+        fs::write(
+            &icm_file,
+            "[ICM Ver] 1.1\n\
+             [Begin ICM Model] CONN1\n\
+             Number_of_lines = 1\n\
+             Length = 0.02\n\
+             [Resistance Matrix]\n\
+             2.0\n\
+             [Inductance Matrix]\n\
+             250n\n\
+             [Capacitance Matrix]\n\
+             100p\n\
+             [End ICM Model]\n",
+        )
+        .unwrap();
+        let ibs_file = tmp_dir.join("sys.ibs");
+        fs::write(
+            &ibs_file,
+            "[IBIS Ver] 5.0\n\
+             [File Name] sys.ibs\n\
+             [Component] U_SYS\n\
+             [Manufacturer] SISim\n\
+             [Package]\n\
+             R_pkg 0.1 0.1 0.1\n\
+             L_pkg 0.5n 0.5n 0.5n\n\
+             C_pkg 0.2p 0.2p 0.2p\n\
+             [Pin] signal_name model_name\n\
+             P1 DQ0 RX_MOD\n\
+             [Model] RX_MOD\n\
+             Model_type Input\n\
+             C_comp 1.0p 1.0p 1.0p\n\
+             [Voltage Range] 1.0 1.0 1.0\n\
+             [GND Clamp]\n\
+             -1.0 -0.02 -0.02 -0.02\n\
+              0.0  0.00  0.00  0.00\n\
+              1.0  0.02  0.02  0.02\n\
+             [End]\n",
+        )
+        .unwrap();
+
+        let sys_deck = tmp_dir.join("sys_interconnect.sp");
+        fs::write(
+            &sys_deck,
+            format!(
+                "* System-level .PKG + .EBD + .ICM + .IBIS test\n\
+                 .pkg pk1 FILE='{}' MODEL='PKG1'\n\
+                 .ebd bd1 FILE='{}'\n\
+                 .icm ic1 FILE='{}' MODEL='CONN1'\n\
+                 .ibis u1 FILE='{}' COMPONENT='U_SYS'\n\
+                 Vdrv pk1_die_A1 0 PWL(0 0 100p 0 150p 1.0 2n 1.0)\n\
+                 Rlink1 pk1_pin_A1 bd1_J1 0.1\n\
+                 Rlink2 bd1_U1_A1 ic1_in_1 0.1\n\
+                 Rlink3 ic1_out_1 u1_P1 0.1\n\
+                 .tran 10p 1.0n\n\
+                 .measure tran v_rx FIND v(u1_P1) AT=0.95n\n\
+                 .end\n",
+                pkg_file.display(),
+                ebd_file.display(),
+                icm_file.display(),
+                ibs_file.display()
+            ),
+        )
+        .unwrap();
+        let res_sys = run_netlist(
+            &sys_deck,
+            &RunConfig {
+                out_dir: Some(out_dir.join("sys")),
+                threads: 1,
+                ..RunConfig::default()
+            },
+        )
+        .expect("system .PKG/.EBD/.ICM/.IBIS netlist should succeed");
+        let v_rx = res_sys.measurements[0]
+            .iter()
+            .find(|r| r.name == "v_rx")
+            .and_then(|r| r.value)
+            .expect("v_rx");
+        assert!(
+            v_rx > 0.90 && v_rx < 1.05,
+            "expected system path to drive u1_P1 near 1.0 V, got v_rx={v_rx}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

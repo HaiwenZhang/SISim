@@ -336,6 +336,7 @@ version = "0.1.0"
 dependencies = [
  "rayon",
  "sisim-expr",
+ "sisim-field2d",
  "sisim-ibis",
  "sisim-ir",
  "sisim-netlist",
@@ -365,6 +366,13 @@ name = "sisim-expr"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "sisim-field2d"
+version = "0.1.0"
+dependencies = [
+ "sisim-linalg",
 ]
 
 [[package]]

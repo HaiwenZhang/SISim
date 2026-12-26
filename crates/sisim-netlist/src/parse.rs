@@ -448,6 +448,57 @@ fn parse_dot_cmd(
             }
             Some(StmtKind::StatEye(params))
         }
+        ".ibis" | ".pkg" | ".ebd" | ".icm" | ".material" | ".shape" | ".layerstack"
+        | ".fsoptions" => {
+            let mut name = String::new();
+            let mut positional = Vec::new();
+            let mut params = Vec::new();
+            let mut cur_key: Option<String> = None;
+            let mut cur_val = String::new();
+
+            for (idx, f) in args.iter().enumerate() {
+                match f {
+                    Field::KeyVal { key, val } => {
+                        if let Some(k) = cur_key.take() {
+                            params.push((k, cur_val.clone()));
+                            cur_val.clear();
+                        }
+                        cur_key = Some(key.clone());
+                        cur_val.push_str(val);
+                    }
+                    _ => {
+                        if cur_key.is_some() {
+                            if !cur_val.is_empty() {
+                                cur_val.push(' ');
+                            }
+                            cur_val.push_str(&f.raw_value());
+                        } else if idx == 0 {
+                            name = f.raw_value();
+                        } else {
+                            positional.push(f.raw_value());
+                        }
+                    }
+                }
+            }
+            if let Some(k) = cur_key {
+                params.push((k, cur_val));
+            }
+            let block = DotBlockCmd {
+                name,
+                positional,
+                params,
+            };
+            match cmd.as_str() {
+                ".ibis" => Some(StmtKind::IbisCard(block)),
+                ".pkg" => Some(StmtKind::PkgCard(block)),
+                ".ebd" => Some(StmtKind::EbdCard(block)),
+                ".icm" => Some(StmtKind::IcmCard(block)),
+                ".material" => Some(StmtKind::Material(block)),
+                ".shape" => Some(StmtKind::Shape(block)),
+                ".layerstack" => Some(StmtKind::LayerStack(block)),
+                _ => Some(StmtKind::FsOptions(block)),
+            }
+        }
         ".endl" => {
             // Standalone .endl (if encountered outside section extraction)
             Some(StmtKind::Ends(args.first().map(|f| f.as_str().to_string())))

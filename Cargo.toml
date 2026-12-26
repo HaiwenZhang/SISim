@@ -9,6 +9,7 @@ members = [
     "crates/sisim-netlist",
     "crates/sisim-touchstone",
     "crates/sisim-ibis",
+    "crates/sisim-field2d",
     "crates/sisim-ir",
     "crates/sisim-elab",
     "crates/sisim-fit",
@@ -38,6 +39,7 @@ sisim-linalg = { path = "crates/sisim-linalg" }
 sisim-expr = { path = "crates/sisim-expr" }
 sisim-netlist = { path = "crates/sisim-netlist" }
 sisim-touchstone = { path = "crates/sisim-touchstone" }
+sisim-field2d = { path = "crates/sisim-field2d" }
 sisim-ibis = { path = "crates/sisim-ibis" }
 sisim-ir = { path = "crates/sisim-ir" }
 sisim-elab = { path = "crates/sisim-elab" }

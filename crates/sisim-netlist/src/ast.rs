@@ -41,8 +41,25 @@ pub enum StmtKind {
     Nodeset(Vec<(String, String)>),
     Alter(Option<String>),
     StatEye(Vec<(String, String)>),
+    IbisCard(DotBlockCmd),
+    PkgCard(DotBlockCmd),
+    EbdCard(DotBlockCmd),
+    IcmCard(DotBlockCmd),
+    Material(DotBlockCmd),
+    Shape(DotBlockCmd),
+    LayerStack(DotBlockCmd),
+    FsOptions(DotBlockCmd),
     End,
     Unknown(String),
+}
+
+/// Generic HSPICE dot-card representation with name, positional args, and ordered `key=val` pairs
+/// (used for `.IBIS`, `.PKG`, `.EBD`, `.ICM`, `.MATERIAL`, `.SHAPE`, `.LAYERSTACK`, `.FSOPTIONS`).
+#[derive(Debug, Clone)]
+pub struct DotBlockCmd {
+    pub name: String,
+    pub positional: Vec<String>,
+    pub params: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]

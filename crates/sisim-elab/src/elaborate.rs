@@ -143,6 +143,11 @@ fn elaborate_variant(
     let mut lin_cmd: Option<(LinCmd, Origin)> = None;
     let mut op_origin: Option<Origin> = None;
     let mut stateye_cmd: Option<(Vec<(String, String)>, Origin)> = None;
+    let mut ibis_cards: Vec<(sisim_netlist::DotBlockCmd, Origin)> = Vec::new();
+    let mut pkg_cards: Vec<(sisim_netlist::DotBlockCmd, Origin)> = Vec::new();
+    let mut ebd_cards: Vec<(sisim_netlist::DotBlockCmd, Origin)> = Vec::new();
+    let mut icm_cards: Vec<(sisim_netlist::DotBlockCmd, Origin)> = Vec::new();
+    let mut fs_env = crate::system_ibis::FieldSolverEnv::default();
 
     // First scan `.OPTION` for `redefsub` & `search`
     for stmt in stmts {
@@ -241,6 +246,14 @@ fn elaborate_variant(
             StmtKind::Measure(mc) => top_measures.push((mc.clone(), stmt.origin.clone())),
             StmtKind::Ic(pairs) => ic_cmds.push((pairs.clone(), stmt.origin.clone())),
             StmtKind::Nodeset(pairs) => nodeset_cmds.push((pairs.clone(), stmt.origin.clone())),
+            StmtKind::IbisCard(c) => ibis_cards.push((c.clone(), stmt.origin.clone())),
+            StmtKind::PkgCard(c) => pkg_cards.push((c.clone(), stmt.origin.clone())),
+            StmtKind::EbdCard(c) => ebd_cards.push((c.clone(), stmt.origin.clone())),
+            StmtKind::IcmCard(c) => icm_cards.push((c.clone(), stmt.origin.clone())),
+            StmtKind::Material(c) => fs_env.register_material(c),
+            StmtKind::Shape(c) => fs_env.register_shape(c),
+            StmtKind::LayerStack(c) => fs_env.register_layerstack(c),
+            StmtKind::FsOptions(c) => fs_env.register_fsoptions(c),
             StmtKind::Option(_)
             | StmtKind::End
             | StmtKind::Alter(_)
@@ -278,6 +291,7 @@ fn elaborate_variant(
         models: &models,
         pat_defs: &pat_defs,
         globals: &globals,
+        fs_env: &fs_env,
         sources,
         search,
         ext_cache,
@@ -288,6 +302,54 @@ fn elaborate_variant(
         if let StmtKind::Element(card) = &stmt.kind {
             expand_element(card, "", None, &top_scope, &stmt.origin, 0, &mut ctx);
         }
+    }
+
+    // Lower system-level .PKG / .EBD / .ICM / .IBIS component cards
+    for (card, origin) in &pkg_cards {
+        crate::system_ibis::lower_pkg_card(
+            card,
+            origin,
+            ctx.nodes,
+            ctx.devices,
+            ctx.sources,
+            ctx.search,
+            ctx.diags,
+        );
+    }
+    for (card, origin) in &ebd_cards {
+        crate::system_ibis::lower_ebd_card(
+            card,
+            origin,
+            ctx.nodes,
+            ctx.devices,
+            ctx.sources,
+            ctx.search,
+            ctx.diags,
+        );
+    }
+    for (card, origin) in &icm_cards {
+        crate::system_ibis::lower_icm_card(
+            card,
+            origin,
+            ctx.nodes,
+            ctx.devices,
+            ctx.ext_cache,
+            ctx.sources,
+            ctx.search,
+            ctx.diags,
+        );
+    }
+    for (card, origin) in &ibis_cards {
+        crate::system_ibis::lower_ibis_component_card(
+            card,
+            origin,
+            ctx.nodes,
+            ctx.devices,
+            ctx.ext_cache,
+            ctx.sources,
+            ctx.search,
+            ctx.diags,
+        );
     }
 
     // 4. Elaborate `.IC` and `.NODESET`
@@ -881,6 +943,7 @@ struct ExpandCtx<'a> {
     models: &'a HashMap<String, (ModelCard, Origin)>,
     pat_defs: &'a HashMap<String, String>,
     globals: &'a HashSet<String>,
+    fs_env: &'a crate::system_ibis::FieldSolverEnv,
     sources: &'a SourceMap,
     search: &'a SearchPath,
     ext_cache: &'a mut ExternalCache,
@@ -2157,7 +2220,19 @@ fn elaborate_wline(
         s.trim_matches(|c| c == '\'' || c == '"')
             .to_ascii_lowercase()
     });
-    if let Some(raw_tbl) = find_kv(&merged, "table") {
+    if modeltype.as_deref() == Some("fieldsolver") {
+        if let Some(pts) = ctx
+            .fs_env
+            .solve_wline_fieldsolver(&merged, n_lines, origin, ctx.diags)
+            && !pts.is_empty()
+        {
+            r0 = pts[0].r.clone();
+            l0 = pts[0].l.clone();
+            g0 = pts[0].g.clone();
+            c0 = pts[0].c.clone();
+            table = Some(pts);
+        }
+    } else if let Some(raw_tbl) = find_kv(&merged, "table") {
         let parsed = parse_inline_rlgc_table(raw_tbl, n_lines);
         if !parsed.is_empty() {
             r0 = parsed[0].r.clone();
