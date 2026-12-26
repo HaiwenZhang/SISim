@@ -3,7 +3,7 @@
 
 use std::io;
 
-use crate::header::{ColumnInfo, RunStatus, WaveHeader};
+use crate::header::{ColumnInfo, ColumnKind, RunStatus, WaveHeader};
 use crate::sink::WaveSink;
 
 #[derive(Debug, Clone)]
@@ -12,6 +12,8 @@ pub struct Waveforms {
     pub plotname: String,
     pub raw_plotname: String,
     pub job_label: Option<String>,
+    pub sweep_name: String,
+    pub sweep_kind: ColumnKind,
     pub time: Vec<f64>,
     pub columns: Vec<ColumnInfo>,
     pub data: Vec<Vec<f64>>,
@@ -25,6 +27,8 @@ impl Waveforms {
             plotname: "Transient Analysis".to_string(),
             raw_plotname: "Transient Analysis".to_string(),
             job_label: None,
+            sweep_name: "time".to_string(),
+            sweep_kind: ColumnKind::Time,
             time: Vec::new(),
             columns: Vec::new(),
             data: Vec::new(),
@@ -38,6 +42,8 @@ impl Waveforms {
             title: self.title.clone(),
             plotname: self.raw_plotname.clone(),
             job_label: self.job_label.clone(),
+            sweep_name: self.sweep_name.clone(),
+            sweep_kind: self.sweep_kind,
             columns: self.columns.clone(),
         };
         sink.begin(&header)?;
@@ -105,6 +111,8 @@ impl WaveSink for MemorySink {
             plotname: header.full_plotname(),
             raw_plotname: header.plotname.clone(),
             job_label: header.job_label.clone(),
+            sweep_name: header.sweep_name.clone(),
+            sweep_kind: header.sweep_kind,
             time: Vec::new(),
             columns: header.columns.clone(),
             data,

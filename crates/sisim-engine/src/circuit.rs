@@ -408,6 +408,7 @@ impl EngineCircuit {
                     dc,
                     waveform,
                     rout,
+                    ..
                 } => {
                     if let Waveform::Pat(p) = waveform
                         && p.has_high_z()
@@ -432,6 +433,7 @@ impl EngineCircuit {
                     n_neg,
                     dc,
                     waveform,
+                    ..
                 } => {
                     isources.push(ISourceElem {
                         n_pos: *n_pos,
@@ -1593,6 +1595,15 @@ impl EngineCircuit {
                 ProbeExpr::BranchCurrent(name) => self
                     .branch_by_name
                     .get(&name.to_ascii_lowercase())
+                    .map(|&br| sol[br])
+                    .unwrap_or(0.0),
+                ProbeExpr::AcVoltage { pos, neg, .. } => match neg {
+                    Some(nn) => Self::node_v(sol, *pos) - Self::node_v(sol, *nn),
+                    None => Self::node_v(sol, *pos),
+                },
+                ProbeExpr::AcCurrent { device, .. } => self
+                    .branch_by_name
+                    .get(&device.to_ascii_lowercase())
                     .map(|&br| sol[br])
                     .unwrap_or(0.0),
             };

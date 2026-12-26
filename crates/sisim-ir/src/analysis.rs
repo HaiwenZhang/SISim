@@ -57,6 +57,100 @@ impl TranAnalysis {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcSweepKind {
+    Dec,
+    Oct,
+    Lin,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinConfig {
+    pub sparcalc: bool,
+    pub filename: Option<String>,
+    pub format: String,
+    pub gdcalc: bool,
+    pub mixed_mode: bool,
+}
+
+impl Default for LinConfig {
+    fn default() -> Self {
+        Self {
+            sparcalc: true,
+            filename: None,
+            format: "ri".to_string(),
+            gdcalc: false,
+            mixed_mode: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AcAnalysis {
+    pub sweep: AcSweepKind,
+    pub npts: usize,
+    pub fstart: f64,
+    pub fstop: f64,
+    pub lin: Option<LinConfig>,
+}
+
+impl AcAnalysis {
+    pub fn frequencies(&self) -> Vec<f64> {
+        let f0 = self.fstart.max(1e-9);
+        let f1 = self.fstop.max(f0);
+        let n = self.npts.max(1);
+        match self.sweep {
+            AcSweepKind::Lin => {
+                if n == 1 || (f1 - f0).abs() <= 1e-30 {
+                    vec![f0]
+                } else {
+                    (0..n)
+                        .map(|k| f0 + (f1 - f0) * (k as f64 / (n - 1) as f64))
+                        .collect()
+                }
+            }
+            AcSweepKind::Dec => {
+                let decades = (f1 / f0).log10().max(0.0);
+                let total = (decades * n as f64).round().max(1.0) as usize;
+                let mut freqs = Vec::with_capacity(total + 1);
+                for k in 0..=total {
+                    let f = f0 * 10.0_f64.powf(k as f64 / n as f64);
+                    if f <= f1 * (1.0 + 1e-9) {
+                        freqs.push(f.min(f1));
+                    }
+                }
+                if freqs
+                    .last()
+                    .map(|&x| (x - f1).abs() > 1e-6 * f1)
+                    .unwrap_or(true)
+                {
+                    freqs.push(f1);
+                }
+                freqs
+            }
+            AcSweepKind::Oct => {
+                let octaves = (f1 / f0).log2().max(0.0);
+                let total = (octaves * n as f64).round().max(1.0) as usize;
+                let mut freqs = Vec::with_capacity(total + 1);
+                for k in 0..=total {
+                    let f = f0 * 2.0_f64.powf(k as f64 / n as f64);
+                    if f <= f1 * (1.0 + 1e-9) {
+                        freqs.push(f.min(f1));
+                    }
+                }
+                if freqs
+                    .last()
+                    .map(|&x| (x - f1).abs() > 1e-6 * f1)
+                    .unwrap_or(true)
+                {
+                    freqs.push(f1);
+                }
+                freqs
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StatEyeConfig {
     pub ui: Option<f64>,
@@ -68,5 +162,6 @@ pub struct StatEyeConfig {
 pub enum Analysis {
     Op,
     Tran(TranAnalysis),
+    Ac(AcAnalysis),
     StatEye(StatEyeConfig),
 }

@@ -82,7 +82,12 @@ impl<W: Write + Seek + Send> WaveSink for RawSink<W> {
             width = POINTS_FIELD_WIDTH
         )?;
         writeln!(self.writer, "Variables:")?;
-        writeln!(self.writer, "\t0\ttime\ttime")?;
+        writeln!(
+            self.writer,
+            "\t0\t{}\t{}",
+            header.sweep_name,
+            header.sweep_kind.as_raw_type()
+        )?;
         for (i, col) in header.columns.iter().enumerate() {
             writeln!(
                 self.writer,

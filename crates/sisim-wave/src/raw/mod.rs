@@ -42,11 +42,18 @@ impl RawPlot {
         } else {
             Vec::new()
         };
+        let (sweep_name, sweep_kind) = self
+            .variables
+            .first()
+            .map(|v| (v.name.clone(), v.kind))
+            .unwrap_or_else(|| ("time".to_string(), ColumnKind::Time));
         crate::memory::Waveforms {
             title: self.title.clone(),
             plotname: self.plotname.clone(),
             raw_plotname: self.plotname.clone(),
             job_label: None,
+            sweep_name,
+            sweep_kind,
             time,
             columns,
             data,

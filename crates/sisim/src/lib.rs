@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The SISim Authors
 
+pub mod measure;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use sisim_engine::{NativeBackend, SolverKind};
-use sisim_ir::{Backend, RunStats, SimJob};
+use sisim_ir::{Backend, MeasureDomain, RunStats, SimJob};
 use sisim_ngspice::NgspiceBackend;
 use sisim_source::{Diagnostic, SourceMap};
-use sisim_wave::{CsvSink, MemorySink, RawSink, WaveSink, Waveforms};
+use sisim_wave::{
+    CsvSink, MeasureRecord, MemorySink, RawSink, WaveSink, Waveforms, format_mt0,
+    format_print_table,
+};
+
+pub use crate::measure::{evaluate_job_measures, measure_file_ext};
 
 pub use sisim_engine::SolverKind as NativeSolver;
 pub use sisim_engine::{DEFAULT_MAX_AUTO_THREADS, install_pool, par_enabled, resolve_num_threads};
@@ -62,6 +69,7 @@ pub struct RunOutput {
     pub sources: SourceMap,
     pub stats: Vec<RunStats>,
     pub output_files: Vec<PathBuf>,
+    pub measurements: Vec<Vec<MeasureRecord>>,
     pub warnings: Vec<Diagnostic>,
 }
 
@@ -102,7 +110,6 @@ pub fn run_netlist_to_memory(
 }
 
 type JobMemResult = Result<(Vec<Waveforms>, RunStats), Vec<Diagnostic>>;
-type JobCsvResult = Result<(PathBuf, RunStats), Vec<Diagnostic>>;
 
 /// Parse, elaborate, and run an HSPICE netlist into in-memory `Waveforms` with explicit thread count.
 #[allow(clippy::type_complexity)]
@@ -125,8 +132,12 @@ pub fn run_netlist_to_memory_with_threads(
                 .par_iter()
                 .map(|job| {
                     let mut sink = MemorySink::new();
-                    let st = backend.run(job, &mut sink)?;
-                    Ok((sink.into_plots(), st))
+                    let mut st = backend.run(job, &mut sink)?;
+                    let plots = sink.into_plots();
+                    if !job.measures.is_empty() {
+                        st.measures = evaluate_job_measures(job, plots.first(), &st.measures);
+                    }
+                    Ok((plots, st))
                 })
                 .collect();
             let mut plots = Vec::with_capacity(checked.jobs.len());
@@ -143,15 +154,23 @@ pub fn run_netlist_to_memory_with_threads(
             return Ok((plots, stats));
         }
 
-        let mut sink = MemorySink::new();
+        let mut plots = Vec::with_capacity(checked.jobs.len());
         let mut stats = Vec::with_capacity(checked.jobs.len());
         for job in &checked.jobs {
+            let mut sink = MemorySink::new();
             match backend.run(job, &mut sink) {
-                Ok(st) => stats.push(st),
+                Ok(mut st) => {
+                    let job_plots = sink.into_plots();
+                    if !job.measures.is_empty() {
+                        st.measures = evaluate_job_measures(job, job_plots.first(), &st.measures);
+                    }
+                    plots.extend(job_plots);
+                    stats.push(st);
+                }
                 Err(diags) => return Err((checked.sources, diags)),
             }
         }
-        Ok((sink.into_plots(), stats))
+        Ok((plots, stats))
     })
 }
 
@@ -197,7 +216,101 @@ pub fn run_netlist(
 
         let mut stats = Vec::with_capacity(checked.jobs.len());
         let mut output_files = Vec::new();
+        let mut measurements: Vec<Vec<MeasureRecord>> = Vec::with_capacity(checked.jobs.len());
         let run_jobs_par = checked.jobs.len() > 1 && par_enabled();
+
+        let job_needs_postproc = |job: &SimJob| -> bool {
+            !job.measures.is_empty()
+                || job
+                    .prints
+                    .iter()
+                    .any(|p| p.domain != MeasureDomain::StatEye && !p.probe_indices.is_empty())
+        };
+
+        let emit_postproc = |idx: usize,
+                             job: &SimJob,
+                             st: &mut RunStats,
+                             wf: Option<&Waveforms>,
+                             output_files: &mut Vec<PathBuf>,
+                             measurements: &mut Vec<Vec<MeasureRecord>>|
+         -> Result<(), Box<Diagnostic>> {
+            let suffix = match &job.label {
+                Some(l) if !l.is_empty() => format!("_{l}"),
+                _ if checked.jobs.len() > 1 => format!("_{idx}"),
+                _ => String::new(),
+            };
+            // Write extra outputs produced by backend (e.g. `.LIN` `.sNp` or `.STATEYE` `printSte/`)
+            for extra in &st.extra_outputs {
+                let target = out_dir.join(&extra.rel_path);
+                if let Some(parent) = target.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        Box::new(Diagnostic::error(
+                            sisim_source::code::E_IO_ERROR,
+                            format!("cannot create '{}': {e}", parent.display()),
+                            sisim_source::Origin::synthetic(),
+                        ))
+                    })?;
+                }
+                fs::write(&target, &extra.bytes).map_err(|e| {
+                    Box::new(Diagnostic::error(
+                        sisim_source::code::E_IO_ERROR,
+                        format!("cannot write '{}': {e}", target.display()),
+                        sisim_source::Origin::synthetic(),
+                    ))
+                })?;
+                output_files.push(target);
+            }
+            // Evaluate and write `.MEASURE` results
+            let recs = if !job.measures.is_empty() {
+                let r = evaluate_job_measures(job, wf, &st.measures);
+                st.measures = r.clone();
+                let ext = measure_file_ext(job);
+                let mt_path = out_dir.join(format!("{stem}{suffix}.{ext}"));
+                let title = job.label.as_deref().unwrap_or(&job.title);
+                let txt = format_mt0(title, idx + 1, job.options.temp_c, &r);
+                fs::write(&mt_path, txt).map_err(|e| {
+                    Box::new(Diagnostic::error(
+                        sisim_source::code::E_IO_ERROR,
+                        format!("cannot write '{}': {e}", mt_path.display()),
+                        sisim_source::Origin::synthetic(),
+                    ))
+                })?;
+                output_files.push(mt_path);
+                r
+            } else {
+                Vec::new()
+            };
+            measurements.push(recs);
+
+            // Write `.PRINT` tabular files (non-STATEYE)
+            if let Some(w) = wf {
+                let mut print_cols: Vec<usize> = Vec::new();
+                for pr in &job.prints {
+                    if pr.domain != MeasureDomain::StatEye {
+                        for &ci in &pr.probe_indices {
+                            if !print_cols.contains(&ci) {
+                                print_cols.push(ci);
+                            }
+                        }
+                    }
+                }
+                if !print_cols.is_empty() {
+                    let pr_path = out_dir.join(format!("{stem}{suffix}.print"));
+                    let table = format_print_table(w, &print_cols);
+                    fs::write(&pr_path, table).map_err(|e| {
+                        Box::new(Diagnostic::error(
+                            sisim_source::code::E_IO_ERROR,
+                            format!("cannot write '{}': {e}", pr_path.display()),
+                            sisim_source::Origin::synthetic(),
+                        ))
+                    })?;
+                    output_files.push(pr_path);
+                }
+            }
+            Ok(())
+        };
 
         match config.format {
             OutputFormat::Raw => {
@@ -222,9 +335,19 @@ pub fn run_netlist(
                             Ok((mem.into_plots(), st))
                         })
                         .collect();
-                    for res in results {
+                    for (idx, (job, res)) in checked.jobs.iter().zip(results).enumerate() {
                         match res {
-                            Ok((plots, st)) => {
+                            Ok((plots, mut st)) => {
+                                if let Err(d) = emit_postproc(
+                                    idx,
+                                    job,
+                                    &mut st,
+                                    plots.first(),
+                                    &mut output_files,
+                                    &mut measurements,
+                                ) {
+                                    return Err((checked.sources, vec![*d]));
+                                }
                                 for wf in plots {
                                     wf.replay_to(&mut sink).map_err(|e| {
                                         (
@@ -246,17 +369,65 @@ pub fn run_netlist(
                         }
                     }
                 } else {
-                    for job in &checked.jobs {
-                        match backend.run(job, &mut sink) {
-                            Ok(st) => stats.push(st),
-                            Err(diags) => return Err((checked.sources, diags)),
+                    for (idx, job) in checked.jobs.iter().enumerate() {
+                        if job_needs_postproc(job) {
+                            let mut mem = MemorySink::new();
+                            let mut st = match backend.run(job, &mut mem) {
+                                Ok(s) => s,
+                                Err(diags) => return Err((checked.sources, diags)),
+                            };
+                            let plots = mem.into_plots();
+                            if let Err(d) = emit_postproc(
+                                idx,
+                                job,
+                                &mut st,
+                                plots.first(),
+                                &mut output_files,
+                                &mut measurements,
+                            ) {
+                                return Err((checked.sources, vec![*d]));
+                            }
+                            for wf in plots {
+                                wf.replay_to(&mut sink).map_err(|e| {
+                                    (
+                                        checked.sources.clone(),
+                                        vec![Diagnostic::error(
+                                            sisim_source::code::E_IO_ERROR,
+                                            format!(
+                                                "failed to write '{}': {e}",
+                                                out_path.display()
+                                            ),
+                                            sisim_source::Origin::synthetic(),
+                                        )],
+                                    )
+                                })?;
+                            }
+                            stats.push(st);
+                        } else {
+                            let mut st = match backend.run(job, &mut sink) {
+                                Ok(s) => s,
+                                Err(diags) => return Err((checked.sources, diags)),
+                            };
+                            if let Err(d) = emit_postproc(
+                                idx,
+                                job,
+                                &mut st,
+                                None,
+                                &mut output_files,
+                                &mut measurements,
+                            ) {
+                                return Err((checked.sources, vec![*d]));
+                            }
+                            stats.push(st);
                         }
                     }
                 }
                 output_files.push(out_path);
             }
             OutputFormat::Csv => {
-                let run_one_csv = |(idx, job): (usize, &SimJob)| -> JobCsvResult {
+                type JobCsvMemResult =
+                    Result<(PathBuf, RunStats, Option<Waveforms>), Vec<Diagnostic>>;
+                let run_one_csv = |(idx, job): (usize, &SimJob)| -> JobCsvMemResult {
                     let suffix = match &job.label {
                         Some(l) if !l.is_empty() => format!("_{l}"),
                         _ if checked.jobs.len() > 1 => format!("_{idx}"),
@@ -270,19 +441,45 @@ pub fn run_netlist(
                             sisim_source::Origin::synthetic(),
                         )]
                     })?;
-                    let st = backend.run(job, &mut sink)?;
-                    Ok((out_path, st))
+                    if job_needs_postproc(job) {
+                        let mut mem = MemorySink::new();
+                        let st = backend.run(job, &mut mem)?;
+                        let plots = mem.into_plots();
+                        if let Some(w) = plots.first() {
+                            w.replay_to(&mut sink).map_err(|e| {
+                                vec![Diagnostic::error(
+                                    sisim_source::code::E_IO_ERROR,
+                                    format!("failed to write '{}': {e}", out_path.display()),
+                                    sisim_source::Origin::synthetic(),
+                                )]
+                            })?;
+                        }
+                        Ok((out_path, st, plots.into_iter().next()))
+                    } else {
+                        let st = backend.run(job, &mut sink)?;
+                        Ok((out_path, st, None))
+                    }
                 };
                 if run_jobs_par {
-                    let results: Vec<JobCsvResult> = checked
+                    let results: Vec<JobCsvMemResult> = checked
                         .jobs
                         .par_iter()
                         .enumerate()
                         .map(run_one_csv)
                         .collect();
-                    for res in results {
+                    for (idx, (job, res)) in checked.jobs.iter().zip(results).enumerate() {
                         match res {
-                            Ok((p, st)) => {
+                            Ok((p, mut st, wf)) => {
+                                if let Err(d) = emit_postproc(
+                                    idx,
+                                    job,
+                                    &mut st,
+                                    wf.as_ref(),
+                                    &mut output_files,
+                                    &mut measurements,
+                                ) {
+                                    return Err((checked.sources, vec![*d]));
+                                }
                                 output_files.push(p);
                                 stats.push(st);
                             }
@@ -290,9 +487,19 @@ pub fn run_netlist(
                         }
                     }
                 } else {
-                    for pair in checked.jobs.iter().enumerate() {
-                        match run_one_csv(pair) {
-                            Ok((p, st)) => {
+                    for (idx, job) in checked.jobs.iter().enumerate() {
+                        match run_one_csv((idx, job)) {
+                            Ok((p, mut st, wf)) => {
+                                if let Err(d) = emit_postproc(
+                                    idx,
+                                    job,
+                                    &mut st,
+                                    wf.as_ref(),
+                                    &mut output_files,
+                                    &mut measurements,
+                                ) {
+                                    return Err((checked.sources, vec![*d]));
+                                }
                                 output_files.push(p);
                                 stats.push(st);
                             }
@@ -307,6 +514,7 @@ pub fn run_netlist(
             sources: checked.sources,
             stats,
             output_files,
+            measurements,
             warnings: checked.warnings,
         })
     })
@@ -451,5 +659,133 @@ mod tests {
                 rep.overall_max_abs_diff
             );
         }
+    }
+
+    #[test]
+    fn measure_tran_and_print_end_to_end() {
+        let tmp_dir = std::env::temp_dir().join(format!("sisim_meas_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let deck_path = tmp_dir.join("rc_meas.sp");
+        let out_dir = tmp_dir.join("out");
+
+        // R=1k, C=1n => tau=1u; 10-90% rise time = tau*ln(9) = 2.1972u; 50% delay = tau*ln(2) = 0.6931u
+        let deck = "* RC Step .MEASURE + .PRINT test\n\
+             V1 in 0 PULSE(0 1 1u 1n 1n 10u 20u)\n\
+             R1 in out 1k\n\
+             C1 out 0 1n\n\
+             .tran 10n 10u\n\
+             .probe tran v(in) v(out)\n\
+             .print tran v(in) v(out)\n\
+             .measure tran t_delay TRIG v(in) VAL=0.5 RISE=1 TARG v(out) VAL=0.5 RISE=1\n\
+             .measure tran trise TRIG v(out) VAL=0.1 RISE=1 TARG v(out) VAL=0.9 RISE=1\n\
+             .measure tran v_peak MAX v(out) FROM=1u TO=10u\n\
+             .measure tran t_half WHEN v(out)=0.5 RISE=1\n\
+             .measure tran ratio PARAM='trise / t_delay'\n\
+             .end\n";
+        fs::write(&deck_path, deck).unwrap();
+
+        let cfg = RunConfig {
+            out_dir: Some(out_dir.clone()),
+            threads: 1,
+            ..RunConfig::default()
+        };
+        let res = run_netlist(&deck_path, &cfg).expect("measure run should succeed");
+        let meas = &res.measurements[0];
+        let get = |name: &str| {
+            meas.iter()
+                .find(|r| r.name == name)
+                .and_then(|r| r.value)
+                .expect(name)
+        };
+        let t_delay = get("t_delay");
+        let trise = get("trise");
+        let v_peak = get("v_peak");
+        let t_half = get("t_half");
+        let ratio = get("ratio");
+
+        assert!((t_delay - 0.6931e-6).abs() < 15e-9, "t_delay={t_delay}");
+        assert!((trise - 2.1972e-6).abs() < 30e-9, "trise={trise}");
+        assert!((v_peak - 1.0).abs() < 5e-3, "v_peak={v_peak}");
+        assert!((t_half - 1.6931e-6).abs() < 15e-9, "t_half={t_half}");
+        assert!((ratio - trise / t_delay).abs() < 1e-9);
+        assert!(out_dir.join("rc_meas.mt0").exists());
+        assert!(out_dir.join("rc_meas.print").exists());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ac_and_lin_sparam_extraction_matches_analytic() {
+        let tmp_dir = std::env::temp_dir().join(format!("sisim_ac_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let out_dir = tmp_dir.join("out");
+
+        // 1. Analytic 1st-order RC low-pass filter: fc = 1/(2*pi*R*C) = 1 MHz (R=100, C=1.59155n)
+        let ac_deck = tmp_dir.join("rc_ac.sp");
+        fs::write(
+            &ac_deck,
+            "* RC AC test\n\
+             V1 in 0 DC 0 AC 1 0\n\
+             R1 in out 100\n\
+             C1 out 0 1.59154943e-9\n\
+             .ac dec 20 10k 100meg\n\
+             .probe ac vdb(out) vp(out)\n\
+             .measure ac f_3db WHEN vdb(out)=-3.0103 FALL=1\n\
+             .end\n",
+        )
+        .unwrap();
+        let res = run_netlist(
+            &ac_deck,
+            &RunConfig {
+                out_dir: Some(out_dir.clone()),
+                threads: 2,
+                ..RunConfig::default()
+            },
+        )
+        .expect("AC run should succeed");
+        let f_3db = res.measurements[0]
+            .iter()
+            .find(|r| r.name == "f_3db")
+            .and_then(|r| r.value)
+            .expect("f_3db");
+        assert!(
+            (f_3db - 1.0e6).abs() / 1.0e6 < 0.02,
+            "expected f_3db ~ 1 MHz, got {f_3db}"
+        );
+
+        // 2. `.LIN` 2-port series 50-Ohm resistor between Z0=50 ports:
+        //    Exact S11 = S22 = 1/3, S21 = S12 = 2/3 across all frequencies!
+        let lin_deck = tmp_dir.join("series_r_lin.sp");
+        fs::write(
+            &lin_deck,
+            "* Series 50-Ohm .LIN S-parameter extraction\n\
+             P1 p1 0 PORT=1 Z0=50\n\
+             Rser p1 p2 50\n\
+             P2 p2 0 PORT=2 Z0=50\n\
+             .lin sparcalc=1 filename=series_r format=ri\n\
+             .ac lin 11 100meg 10g\n\
+             .end\n",
+        )
+        .unwrap();
+        let _ = run_netlist(
+            &lin_deck,
+            &RunConfig {
+                out_dir: Some(out_dir.clone()),
+                threads: 2,
+                ..RunConfig::default()
+            },
+        )
+        .expect("LIN run should succeed");
+        let s2p = out_dir.join("series_r.s2p");
+        assert!(s2p.exists(), "expected exported Touchstone series_r.s2p");
+        let net = sisim_touchstone::parse_file(&s2p).expect("parse exported s2p");
+        assert_eq!(net.num_ports, 2);
+        assert_eq!(net.freqs_hz.len(), 11);
+        for fi in 0..net.freqs_hz.len() {
+            let s11 = net.get(fi, 0, 0);
+            let s21 = net.get(fi, 1, 0);
+            assert!((s11.re - 1.0 / 3.0).abs() < 1e-6 && s11.im.abs() < 1e-6);
+            assert!((s21.re - 2.0 / 3.0).abs() < 1e-6 && s21.im.abs() < 1e-6);
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

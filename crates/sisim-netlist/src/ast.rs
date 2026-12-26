@@ -27,6 +27,8 @@ pub enum StmtKind {
     Param(Vec<ParamDef>),
     Model(ModelCard),
     Tran(TranCmd),
+    Ac(AcCmd),
+    Lin(LinCmd),
     Op,
     Option(Vec<OptionItem>),
     Probe(ProbeCmd),
@@ -259,6 +261,19 @@ pub struct TranCmd {
 }
 
 #[derive(Debug, Clone)]
+pub struct AcCmd {
+    pub sweep: String,
+    pub npts: String,
+    pub fstart: String,
+    pub fstop: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinCmd {
+    pub params: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct OptionItem {
     pub name: String,
     pub value: Option<String>,
@@ -275,10 +290,12 @@ pub enum ProbeItemAst {
     Voltage {
         node_pos: String,
         node_neg: Option<String>,
+        modifier: Option<String>,
         raw: String,
     },
     Current {
         device: String,
+        modifier: Option<String>,
         raw: String,
     },
     ParExpr {

@@ -40,7 +40,7 @@ impl<W: Write> CsvSink<W> {
 impl<W: Write + Send> WaveSink for CsvSink<W> {
     fn begin(&mut self, header: &WaveHeader) -> io::Result<()> {
         self.n_cols = header.columns.len();
-        write!(self.writer, "time")?;
+        write!(self.writer, "{}", escape_csv_field(&header.sweep_name))?;
         for col in &header.columns {
             write!(self.writer, ",{}", escape_csv_field(&col.name))?;
         }

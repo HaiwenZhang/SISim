@@ -169,6 +169,7 @@ fn main() -> ExitCode {
                         match job.analysis {
                             sisim_ir::Analysis::Op => "OP",
                             sisim_ir::Analysis::Tran(_) => "TRAN",
+                            sisim_ir::Analysis::Ac(_) => "AC",
                             sisim_ir::Analysis::StatEye(_) => "STATEYE",
                         }
                     );
@@ -335,6 +336,14 @@ fn do_run(
                     st.nr_iterations,
                     st.elapsed_secs
                 );
+                if let Some(ms) = res.measurements.get(i) {
+                    for m in ms {
+                        match m.value {
+                            Some(v) => println!("  measure {} = {:.6e}", m.name, v),
+                            None => println!("  measure {} = failed", m.name),
+                        }
+                    }
+                }
             }
             for f in &res.output_files {
                 println!("wrote {}", f.display());

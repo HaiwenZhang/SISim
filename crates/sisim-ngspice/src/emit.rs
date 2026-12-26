@@ -100,6 +100,7 @@ pub fn emit_ngspice_deck(job: &SimJob) -> Result<String, String> {
     let tstop = match &job.analysis {
         Analysis::Tran(tr) => tr.tstop,
         Analysis::Op => 0.0,
+        Analysis::Ac(_) => return Err("ngspice adapter does not support .AC/.LIN".into()),
         Analysis::StatEye(_) => return Err("ngspice does not support .STATEYE".into()),
     };
 
@@ -366,6 +367,7 @@ pub fn emit_ngspice_deck(job: &SimJob) -> Result<String, String> {
         Analysis::Op => {
             let _ = writeln!(out, ".op");
         }
+        Analysis::Ac(_) => return Err("unsupported .AC/.LIN".into()),
         Analysis::StatEye(_) => return Err("unsupported .STATEYE".into()),
     }
 

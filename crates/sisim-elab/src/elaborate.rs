@@ -14,6 +14,7 @@ use sisim_source::code::*;
 use sisim_source::{Diagnostic, Origin, SearchPath, SourceMap};
 
 use crate::external::ExternalCache;
+use crate::measure::{elaborate_measure, elaborate_print};
 use crate::params::ParamScope;
 use crate::stimulus::elaborate_waveform;
 
@@ -60,7 +61,11 @@ pub fn elaborate(
     let base_has_analysis = base_stmts.iter().any(|s| {
         matches!(
             s.kind,
-            StmtKind::Tran(_) | StmtKind::Op | StmtKind::StatEye(_)
+            StmtKind::Tran(_)
+                | StmtKind::Ac(_)
+                | StmtKind::Lin(_)
+                | StmtKind::Op
+                | StmtKind::StatEye(_)
         )
     });
 
@@ -129,9 +134,13 @@ fn elaborate_variant(
     let mut top_params: Vec<(ParamDef, Origin)> = Vec::new();
     let mut top_elements: Vec<Stmt> = Vec::new();
     let mut top_probes: Vec<(ProbeCmd, Origin)> = Vec::new();
+    let mut top_measures: Vec<(MeasureCmd, Origin)> = Vec::new();
+    let mut top_prints: Vec<(PrintCmd, Origin)> = Vec::new();
     let mut ic_cmds: Vec<(Vec<(String, String)>, Origin)> = Vec::new();
     let mut nodeset_cmds: Vec<(Vec<(String, String)>, Origin)> = Vec::new();
     let mut tran_cmd: Option<(TranCmd, Origin)> = None;
+    let mut ac_cmd: Option<(AcCmd, Origin)> = None;
+    let mut lin_cmd: Option<(LinCmd, Origin)> = None;
     let mut op_origin: Option<Origin> = None;
     let mut stateye_cmd: Option<(Vec<(String, String)>, Origin)> = None;
 
@@ -223,14 +232,16 @@ fn elaborate_variant(
                 }
             }
             StmtKind::Tran(tc) => tran_cmd = Some((tc.clone(), stmt.origin.clone())),
+            StmtKind::Ac(ac) => ac_cmd = Some((ac.clone(), stmt.origin.clone())),
+            StmtKind::Lin(lin) => lin_cmd = Some((lin.clone(), stmt.origin.clone())),
             StmtKind::Op => op_origin = Some(stmt.origin.clone()),
             StmtKind::StatEye(params) => stateye_cmd = Some((params.clone(), stmt.origin.clone())),
             StmtKind::Probe(pc) => top_probes.push((pc.clone(), stmt.origin.clone())),
+            StmtKind::Print(pc) => top_prints.push((pc.clone(), stmt.origin.clone())),
+            StmtKind::Measure(mc) => top_measures.push((mc.clone(), stmt.origin.clone())),
             StmtKind::Ic(pairs) => ic_cmds.push((pairs.clone(), stmt.origin.clone())),
             StmtKind::Nodeset(pairs) => nodeset_cmds.push((pairs.clone(), stmt.origin.clone())),
             StmtKind::Option(_)
-            | StmtKind::Print(_)
-            | StmtKind::Measure(_)
             | StmtKind::End
             | StmtKind::Alter(_)
             | StmtKind::Subckt(_)
@@ -302,10 +313,31 @@ fn elaborate_variant(
     }
 
     // 5. Elaborate analysis
+    let lin_cfg = lin_cmd.as_ref().map(|(lc, _)| {
+        let mut cfg = LinConfig::default();
+        for (k, v) in &lc.params {
+            match k.as_str() {
+                "sparcalc" => cfg.sparcalc = v != "0" && !v.eq_ignore_ascii_case("no"),
+                "filename" | "file" => {
+                    cfg.filename = Some(v.trim_matches(|c| c == '\'' || c == '"').to_string());
+                }
+                "format" | "dataformat" => {
+                    cfg.format = v
+                        .trim_matches(|c| c == '\'' || c == '"')
+                        .to_ascii_lowercase();
+                }
+                "gdcalc" => cfg.gdcalc = v != "0" && !v.eq_ignore_ascii_case("no"),
+                "mixedmode2port" | "mixedmode" => cfg.mixed_mode = true,
+                _ => {}
+            }
+        }
+        cfg
+    });
+
     let (analysis, analysis_origin) = if let Some((se_params, origin)) = stateye_cmd {
         let ui = se_params
             .iter()
-            .find(|(k, _)| k == "t")
+            .find(|(k, _)| k == "t" || k == "ui")
             .and_then(|(_, v)| top_scope.eval_str(v, &origin, diags));
         let trf = se_params
             .iter()
@@ -316,6 +348,39 @@ fn elaborate_variant(
                 ui,
                 trf,
                 params: se_params,
+            }),
+            origin,
+        )
+    } else if let Some((ac, origin)) = ac_cmd {
+        let sweep = match ac.sweep.as_str() {
+            "dec" => AcSweepKind::Dec,
+            "oct" => AcSweepKind::Oct,
+            _ => AcSweepKind::Lin,
+        };
+        let npts = top_scope
+            .eval_str(&ac.npts, &origin, diags)?
+            .round()
+            .max(1.0) as usize;
+        let fstart = top_scope.eval_str(&ac.fstart, &origin, diags)?;
+        let fstop = top_scope.eval_str(&ac.fstop, &origin, diags)?;
+        (
+            Analysis::Ac(AcAnalysis {
+                sweep,
+                npts,
+                fstart,
+                fstop,
+                lin: lin_cfg,
+            }),
+            origin,
+        )
+    } else if let Some((_, origin)) = lin_cmd {
+        (
+            Analysis::Ac(AcAnalysis {
+                sweep: AcSweepKind::Lin,
+                npts: 101,
+                fstart: 1e6,
+                fstop: 20e9,
+                lin: lin_cfg,
             }),
             origin,
         )
@@ -345,11 +410,13 @@ fn elaborate_variant(
     } else {
         diags.push(Diagnostic::error(
             E_NO_ANALYSIS,
-            "no analysis command (.TRAN, .OP, or .STATEYE) specified in netlist",
+            "no analysis command (.TRAN, .AC, .LIN, .OP, or .STATEYE) specified in netlist",
             Origin::synthetic(),
         ));
         return None;
     };
+
+    let is_ac_analysis = matches!(analysis, Analysis::Ac(_));
 
     // 6. Bind probes (strict: unknown node MUST error, never zero-fill!)
     let mut probes = Vec::new();
@@ -358,11 +425,13 @@ fn elaborate_variant(
         if is_stateye_probe {
             continue;
         }
+        let probe_is_ac = is_ac_analysis || pc.analysis.as_deref() == Some("ac");
         for item in &pc.items {
             match item {
                 ProbeItemAst::Voltage {
                     node_pos,
                     node_neg,
+                    modifier,
                     raw,
                 } => {
                     let Some(np) = nodes.lookup(node_pos) else {
@@ -373,8 +442,8 @@ fn elaborate_variant(
                         ));
                         continue;
                     };
-                    if let Some(neg_name) = node_neg {
-                        let Some(nn) = nodes.lookup(neg_name) else {
+                    let nn = if let Some(neg_name) = node_neg {
+                        let Some(id) = nodes.lookup(neg_name) else {
                             diags.push(Diagnostic::error(
                                 E_UNDEF_PROBE_NODE,
                                 format!("probe '{raw}' references undefined node '{neg_name}'"),
@@ -382,24 +451,51 @@ fn elaborate_variant(
                             ));
                             continue;
                         };
-                        probes.push(ProbeSpec {
-                            label: format!(
-                                "v({},{})",
-                                node_pos.to_ascii_lowercase(),
-                                neg_name.to_ascii_lowercase()
-                            ),
-                            expr: ProbeExpr::DiffVoltage(np, nn),
-                            origin: origin.clone(),
-                        });
+                        Some(id)
                     } else {
-                        probes.push(ProbeSpec {
-                            label: format!("v({})", node_pos.to_ascii_lowercase()),
-                            expr: ProbeExpr::NodeVoltage(np),
-                            origin: origin.clone(),
-                        });
-                    }
+                        None
+                    };
+                    let prefix = modifier.as_deref().unwrap_or("v");
+                    let label = if let Some(neg_name) = node_neg {
+                        format!(
+                            "{prefix}({},{})",
+                            node_pos.to_ascii_lowercase(),
+                            neg_name.to_ascii_lowercase()
+                        )
+                    } else {
+                        format!("{prefix}({})", node_pos.to_ascii_lowercase())
+                    };
+                    let ac_part = match modifier.as_deref() {
+                        Some("vdb") => Some(AcPart::Db),
+                        Some("vm") => Some(AcPart::Mag),
+                        Some("vp") => Some(AcPart::PhaseDeg),
+                        Some("vr") => Some(AcPart::Real),
+                        Some("vi") => Some(AcPart::Imag),
+                        _ if probe_is_ac => Some(AcPart::Mag),
+                        _ => None,
+                    };
+                    let expr = if let Some(part) = ac_part {
+                        ProbeExpr::AcVoltage {
+                            pos: np,
+                            neg: nn,
+                            part,
+                        }
+                    } else if let Some(nn_id) = nn {
+                        ProbeExpr::DiffVoltage(np, nn_id)
+                    } else {
+                        ProbeExpr::NodeVoltage(np)
+                    };
+                    probes.push(ProbeSpec {
+                        label,
+                        expr,
+                        origin: origin.clone(),
+                    });
                 }
-                ProbeItemAst::Current { device, raw } => {
+                ProbeItemAst::Current {
+                    device,
+                    modifier,
+                    raw,
+                } => {
                     let dev_lower = device.to_ascii_lowercase();
                     if !devices
                         .iter()
@@ -412,9 +508,27 @@ fn elaborate_variant(
                         ));
                         continue;
                     }
+                    let prefix = modifier.as_deref().unwrap_or("i");
+                    let ac_part = match modifier.as_deref() {
+                        Some("idb") => Some(AcPart::Db),
+                        Some("im") => Some(AcPart::Mag),
+                        Some("ip") => Some(AcPart::PhaseDeg),
+                        Some("ir") => Some(AcPart::Real),
+                        Some("ii") => Some(AcPart::Imag),
+                        _ if probe_is_ac => Some(AcPart::Mag),
+                        _ => None,
+                    };
+                    let expr = if let Some(part) = ac_part {
+                        ProbeExpr::AcCurrent {
+                            device: dev_lower.clone(),
+                            part,
+                        }
+                    } else {
+                        ProbeExpr::BranchCurrent(dev_lower.clone())
+                    };
                     probes.push(ProbeSpec {
-                        label: format!("i({dev_lower})"),
-                        expr: ProbeExpr::BranchCurrent(dev_lower),
+                        label: format!("{prefix}({dev_lower})"),
+                        expr,
                         origin: origin.clone(),
                     });
                 }
@@ -432,18 +546,71 @@ fn elaborate_variant(
         }
     }
 
-    // If `.TRAN` has no explicit probes and `.option probe` is not set, probe all non-ground nodes
-    if probes.is_empty() && matches!(analysis, Analysis::Tran(_)) && !options.probe_only {
+    // 7. Elaborate `.MEASURE` and `.PRINT` (auto-interning referenced probes)
+    let default_domain = match &analysis {
+        Analysis::Tran(_) => MeasureDomain::Tran,
+        Analysis::Ac(_) => MeasureDomain::Ac,
+        Analysis::StatEye(_) => MeasureDomain::StatEye,
+        Analysis::Op => MeasureDomain::Op,
+    };
+    let mut measures = Vec::new();
+    for (mc, origin) in &top_measures {
+        if let Some(spec) = elaborate_measure(
+            mc,
+            default_domain,
+            &top_scope,
+            &nodes,
+            &devices,
+            &mut probes,
+            origin,
+            diags,
+        ) {
+            measures.push(spec);
+        }
+    }
+    let mut prints = Vec::new();
+    for (pc, origin) in &top_prints {
+        prints.push(elaborate_print(
+            pc,
+            default_domain,
+            &nodes,
+            &devices,
+            &mut probes,
+            origin,
+        ));
+    }
+
+    // If `.TRAN`/`.AC` has no explicit probes and `.option probe` is not set, probe all non-ground nodes
+    if probes.is_empty()
+        && matches!(analysis, Analysis::Tran(_) | Analysis::Ac(_))
+        && !options.probe_only
+    {
         for idx in 1..nodes.num_nodes() {
             let nid = NodeId(idx as u32);
             let name = nodes.name(nid).to_string();
+            let expr = if is_ac_analysis {
+                ProbeExpr::AcVoltage {
+                    pos: nid,
+                    neg: None,
+                    part: AcPart::Mag,
+                }
+            } else {
+                ProbeExpr::NodeVoltage(nid)
+            };
             probes.push(ProbeSpec {
                 label: format!("v({name})"),
-                expr: ProbeExpr::NodeVoltage(nid),
+                expr,
                 origin: analysis_origin.clone(),
             });
         }
     }
+
+    let mut params_snapshot: Vec<(String, f64)> = top_scope
+        .values
+        .iter()
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    params_snapshot.sort_by(|a, b| a.0.cmp(&b.0));
 
     Some(SimJob {
         title: title.to_string(),
@@ -457,6 +624,9 @@ fn elaborate_variant(
         analysis,
         options,
         probes,
+        measures,
+        prints,
+        params_snapshot,
         analysis_origin,
     })
 }
@@ -892,12 +1062,22 @@ fn expand_element(
             let rout = find_kv(params, "rout")
                 .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
                 .unwrap_or_else(|| wf.rout());
+            let ac = find_kv(params, "ac_mag")
+                .or_else(|| find_kv(params, "ac"))
+                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                .map(|mag| {
+                    let phase = find_kv(params, "ac_phase")
+                        .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                        .unwrap_or(0.0);
+                    (mag, phase)
+                });
             ctx.devices.push(Device {
                 name: dev_name,
                 kind: DeviceKind::VSource {
                     n_pos: np,
                     n_neg: nn,
                     dc: dc_val,
+                    ac,
                     waveform: wf,
                     rout,
                 },
@@ -909,7 +1089,7 @@ fn expand_element(
             n_neg,
             dc,
             waveform,
-            ..
+            params,
         } => {
             let np = map_node(n_pos, hier, port_map, ctx);
             let nn = map_node(n_neg, hier, port_map, ctx);
@@ -934,12 +1114,22 @@ fn expand_element(
                     .unwrap_or_else(|| wf.dc_value()),
                 None => wf.dc_value(),
             };
+            let ac = find_kv(params, "ac_mag")
+                .or_else(|| find_kv(params, "ac"))
+                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                .map(|mag| {
+                    let phase = find_kv(params, "ac_phase")
+                        .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                        .unwrap_or(0.0);
+                    (mag, phase)
+                });
             ctx.devices.push(Device {
                 name: dev_name,
                 kind: DeviceKind::ISource {
                     n_pos: np,
                     n_neg: nn,
                     dc: dc_val,
+                    ac,
                     waveform: wf,
                 },
                 origin: dev_origin,
@@ -1188,31 +1378,84 @@ fn expand_element(
                 }
                 None => None,
             };
+            let ac = find_kv(params, "ac_mag")
+                .or_else(|| find_kv(params, "ac"))
+                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                .map(|mag| {
+                    let phase = find_kv(params, "ac_phase")
+                        .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                        .unwrap_or(0.0);
+                    (mag, phase)
+                });
             let ami_obj = find_kv(params, "ami_obj")
                 .map(|s| s.trim_matches(|c| c == '\'' || c == '"').to_string());
             let ami_param = find_kv(params, "ami_param")
                 .map(|s| s.trim_matches(|c| c == '\'' || c == '"').to_string());
-            // Validate AMI files exist if specified
-            if let Some(ref obj) = ami_obj
-                && ExternalCache::resolve_existing_file(obj, &dev_origin, ctx.sources, ctx.search)
-                    .is_none()
-            {
-                ctx.diags.push(Diagnostic::error(
-                    E_FILE_NOT_FOUND,
-                    format!("AMI shared library '{obj}' not found"),
-                    dev_origin.clone(),
-                ));
-            }
-            if let Some(ref pfile) = ami_param
-                && ExternalCache::resolve_existing_file(pfile, &dev_origin, ctx.sources, ctx.search)
-                    .is_none()
-            {
-                ctx.diags.push(Diagnostic::error(
-                    E_FILE_NOT_FOUND,
-                    format!("AMI parameter file '{pfile}' not found"),
-                    dev_origin.clone(),
-                ));
-            }
+            let ami_remove_dc_offset = find_kv(params, "ami_remove_dc_offset")
+                .map(|s| {
+                    s != "0" && !s.eq_ignore_ascii_case("no") && !s.eq_ignore_ascii_case("false")
+                })
+                .unwrap_or(false);
+            let ami_overrides: Vec<(String, String)> = params
+                .iter()
+                .filter(|(k, _)| k.starts_with("ami_param_") || k.starts_with("ami_override_"))
+                .cloned()
+                .collect();
+            let mut parse_taps = |key: &str| -> Option<Vec<f64>> {
+                let raw = find_kv(params, key)?;
+                let cleaned = raw.trim().trim_matches(|c| {
+                    c == '(' || c == ')' || c == '[' || c == ']' || c == '\'' || c == '"'
+                });
+                let vals: Vec<f64> = cleaned
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                    .collect();
+                if vals.is_empty() { None } else { Some(vals) }
+            };
+            let tx_ffe_taps = parse_taps("emphasis").or_else(|| parse_taps("ffe"));
+            let rx_dfe_taps = parse_taps("dfe").or_else(|| parse_taps("dfe_taps"));
+            // Resolve AMI files to absolute paths if specified
+            let resolved_ami_obj = if let Some(ref obj) = ami_obj {
+                match ExternalCache::resolve_existing_file(
+                    obj,
+                    &dev_origin,
+                    ctx.sources,
+                    ctx.search,
+                ) {
+                    Some(p) => Some(p.to_string_lossy().to_string()),
+                    None => {
+                        ctx.diags.push(Diagnostic::error(
+                            E_FILE_NOT_FOUND,
+                            format!("AMI shared library '{obj}' not found"),
+                            dev_origin.clone(),
+                        ));
+                        Some(obj.clone())
+                    }
+                }
+            } else {
+                None
+            };
+            let resolved_ami_param = if let Some(ref pfile) = ami_param {
+                match ExternalCache::resolve_existing_file(
+                    pfile,
+                    &dev_origin,
+                    ctx.sources,
+                    ctx.search,
+                ) {
+                    Some(p) => Some(p.to_string_lossy().to_string()),
+                    None => {
+                        ctx.diags.push(Diagnostic::error(
+                            E_FILE_NOT_FOUND,
+                            format!("AMI parameter file '{pfile}' not found"),
+                            dev_origin.clone(),
+                        ));
+                        Some(pfile.clone())
+                    }
+                }
+            } else {
+                None
+            };
             ctx.devices.push(Device {
                 name: dev_name,
                 kind: DeviceKind::Port(PortDev {
@@ -1221,9 +1464,14 @@ fn expand_element(
                     n_neg,
                     n_com,
                     z0,
+                    ac,
                     waveform: wf,
-                    ami_obj,
-                    ami_param,
+                    ami_obj: resolved_ami_obj,
+                    ami_param: resolved_ami_param,
+                    ami_remove_dc_offset,
+                    ami_overrides,
+                    tx_ffe_taps,
+                    rx_dfe_taps,
                 }),
                 origin: dev_origin,
             });

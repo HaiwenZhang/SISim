@@ -94,9 +94,14 @@ pub struct PortDev {
     pub n_neg: NodeId,
     pub n_com: Option<NodeId>,
     pub z0: f64,
+    pub ac: Option<(f64, f64)>,
     pub waveform: Option<Waveform>,
     pub ami_obj: Option<String>,
     pub ami_param: Option<String>,
+    pub ami_remove_dc_offset: bool,
+    pub ami_overrides: Vec<(String, String)>,
+    pub tx_ffe_taps: Option<Vec<f64>>,
+    pub rx_dfe_taps: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +132,7 @@ pub enum DeviceKind {
         n_pos: NodeId,
         n_neg: NodeId,
         dc: f64,
+        ac: Option<(f64, f64)>,
         waveform: Waveform,
         rout: f64,
     },
@@ -134,6 +140,7 @@ pub enum DeviceKind {
         n_pos: NodeId,
         n_neg: NodeId,
         dc: f64,
+        ac: Option<(f64, f64)>,
         waveform: Waveform,
     },
     Vcvs {

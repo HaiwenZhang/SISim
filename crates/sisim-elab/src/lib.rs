@@ -3,6 +3,7 @@
 
 pub mod elaborate;
 pub mod external;
+pub mod measure;
 pub mod params;
 pub mod stimulus;
 

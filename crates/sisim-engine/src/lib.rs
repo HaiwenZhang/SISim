@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The SISim Authors
 
+pub mod ac;
 pub mod circuit;
 pub mod foster;
 pub mod ibis_buffer;
@@ -16,6 +17,7 @@ use sisim_source::Diagnostic;
 use sisim_source::code::{E_CAP_AMI, E_CAP_STATEYE, E_IO_ERROR};
 use sisim_wave::{RunStatus, WaveHeader, WaveSink};
 
+use crate::ac::run_ac;
 use crate::circuit::EngineCircuit;
 use crate::linalg::LinearSolver;
 use crate::op::solve_op;
@@ -128,9 +130,12 @@ impl Backend for NativeBackend {
                         nr_iterations: op.iterations,
                         elapsed_secs: t0.elapsed().as_secs_f64(),
                         warnings: circuit.warnings,
+                        extra_outputs: Vec::new(),
+                        measures: Vec::new(),
                     })
                 }
                 Analysis::Tran(t) => run_tran(job, t, &mut circuit, &mut solver, sink),
+                Analysis::Ac(ac) => run_ac(job, ac, &mut circuit, &mut solver, sink),
                 Analysis::StatEye(_) => unreachable!("rejected in check()"),
             }
         })

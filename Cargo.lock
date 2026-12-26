@@ -278,6 +278,7 @@ dependencies = [
  "rayon",
  "sisim-elab",
  "sisim-engine",
+ "sisim-expr",
  "sisim-fit",
  "sisim-ir",
  "sisim-netlist",
@@ -310,6 +311,7 @@ dependencies = [
  "sisim-netlist",
  "sisim-source",
  "sisim-touchstone",
+ "sisim-wave",
  "thiserror",
 ]
 

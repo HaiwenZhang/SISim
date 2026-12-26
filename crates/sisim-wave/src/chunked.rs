@@ -96,6 +96,8 @@ pub fn collect_chunks(chunks: Vec<(Vec<f64>, Vec<Vec<f64>>)>, header: &WaveHeade
         plotname: header.full_plotname(),
         raw_plotname: header.plotname.clone(),
         job_label: header.job_label.clone(),
+        sweep_name: header.sweep_name.clone(),
+        sweep_kind: header.sweep_kind,
         time,
         columns: header.columns.clone(),
         data,

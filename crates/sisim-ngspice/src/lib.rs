@@ -38,6 +38,13 @@ impl Backend for NgspiceBackend {
         let mut errs = Vec::new();
         match &job.analysis {
             Analysis::Tran(_) | Analysis::Op => {}
+            Analysis::Ac(_) => {
+                errs.push(Diagnostic::error(
+                    E_CAP_UNSUPPORTED,
+                    "ngspice backend adapter does not support .AC/.LIN analysis; use --backend rust",
+                    job.analysis_origin.clone(),
+                ));
+            }
             Analysis::StatEye(_) => {
                 errs.push(Diagnostic::error(
                     E_CAP_STATEYE,
@@ -190,7 +197,10 @@ impl Backend for NgspiceBackend {
             Vec::with_capacity(job.probes.len());
         for probe in &job.probes {
             let src: Result<ProbeEvalSource, String> = (|| match &probe.expr {
-                ProbeExpr::NodeVoltage(n) => {
+                ProbeExpr::NodeVoltage(n)
+                | ProbeExpr::AcVoltage {
+                    pos: n, neg: None, ..
+                } => {
                     if n.is_ground() {
                         Ok(ProbeEvalSource::Const(0.0))
                     } else {
@@ -199,7 +209,12 @@ impl Backend for NgspiceBackend {
                         })
                     }
                 }
-                ProbeExpr::DiffVoltage(np, nn) => {
+                ProbeExpr::DiffVoltage(np, nn)
+                | ProbeExpr::AcVoltage {
+                    pos: np,
+                    neg: Some(nn),
+                    ..
+                } => {
                     let cp = if np.is_ground() {
                         None
                     } else {
@@ -228,7 +243,10 @@ impl Backend for NgspiceBackend {
                     }
                     Ok(ProbeEvalSource::Linear(cols, *offset))
                 }
-                ProbeExpr::BranchCurrent(dev_name) => {
+                ProbeExpr::BranchCurrent(dev_name)
+                | ProbeExpr::AcCurrent {
+                    device: dev_name, ..
+                } => {
                     let flat = emit::ng_dev_name(dev_name);
                     let candidates = [
                         format!("i({flat})"),
@@ -323,6 +341,8 @@ impl Backend for NgspiceBackend {
             nr_iterations: 0,
             elapsed_secs: t0.elapsed().as_secs_f64(),
             warnings: Vec::new(),
+            extra_outputs: Vec::new(),
+            measures: Vec::new(),
         })
     }
 }

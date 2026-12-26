@@ -749,6 +749,60 @@ impl IbisRuntime {
         (ku, kd)
     }
 
+    /// Small-signal static pad conductance `dI_pad/dV_pad` around DC operating point `sol` (for `.AC`/`.LIN`).
+    pub fn small_signal_pad_conductance(&self, sol: &[f64]) -> f64 {
+        let v_pad = Self::node_v(sol, self.nd_pad);
+        let v_pu = self
+            .nd_pu
+            .map(|n| Self::node_v(sol, n))
+            .unwrap_or(self.v_pu_ref);
+        let v_pd = self
+            .nd_pd
+            .map(|n| Self::node_v(sol, n))
+            .unwrap_or(self.v_pd_ref);
+        let v_pc = self
+            .nd_pc
+            .map(|n| Self::node_v(sol, n))
+            .unwrap_or(self.v_pc_ref);
+        let v_gc = self
+            .nd_gc
+            .map(|n| Self::node_v(sol, n))
+            .unwrap_or(self.v_gc_ref);
+
+        let mut g_total = 0.0;
+        let driving = self.is_enabled(sol);
+        if driving {
+            let high = self.apply_polarity(self.input_voltage(sol) >= 0.5);
+            if high && self.has_pullup {
+                g_total += (-self.pullup.eval(v_pu - v_pad).1).max(0.0);
+            } else if !high && self.has_pulldown {
+                g_total += self.pulldown.eval(v_pad - v_pd).1.max(0.0);
+            }
+        }
+        if !self.gnd_clamp.is_empty() {
+            g_total += self.gnd_clamp.eval(v_pad - v_gc).1.max(0.0);
+        }
+        if !self.power_clamp.is_empty() {
+            g_total += (-self.power_clamp.eval(v_pc - v_pad).1).max(0.0);
+        }
+        for sub in &self.submodels {
+            let active = match sub.mode {
+                SubmodelMode::All => true,
+                SubmodelMode::Driving => driving,
+                SubmodelMode::NonDriving => !driving,
+            };
+            if active {
+                if !sub.gnd_clamp.is_empty() {
+                    g_total += sub.gnd_clamp.eval(v_pad - v_gc).1.max(0.0);
+                }
+                if !sub.power_clamp.is_empty() {
+                    g_total += (-sub.power_clamp.eval(v_pc - v_pad).1).max(0.0);
+                }
+            }
+        }
+        g_total
+    }
+
     pub fn init_from_dc(&mut self, sol: &[f64]) {
         let vin = self.input_voltage(sol);
         let raw_high = vin >= 0.5;

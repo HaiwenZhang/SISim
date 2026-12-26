@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 sisim-source.workspace = true
+sisim-wave.workspace = true
 sisim-expr.workspace = true
 sisim-netlist.workspace = true
 sisim-touchstone.workspace = true

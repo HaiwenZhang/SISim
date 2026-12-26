@@ -4,6 +4,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnKind {
     Time,
+    Frequency,
     Voltage,
     Current,
     Other,
@@ -13,6 +14,7 @@ impl ColumnKind {
     pub fn as_raw_type(self) -> &'static str {
         match self {
             ColumnKind::Time => "time",
+            ColumnKind::Frequency => "frequency",
             ColumnKind::Voltage => "voltage",
             ColumnKind::Current => "current",
             ColumnKind::Other => "notype",
@@ -22,6 +24,7 @@ impl ColumnKind {
     pub fn from_raw_type(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "time" => ColumnKind::Time,
+            "frequency" => ColumnKind::Frequency,
             "voltage" => ColumnKind::Voltage,
             "current" => ColumnKind::Current,
             _ => ColumnKind::Other,
@@ -56,7 +59,11 @@ pub struct WaveHeader {
     pub title: String,
     pub plotname: String,
     pub job_label: Option<String>,
-    /// Probe columns (excluding the implicit column 0 `time`).
+    /// Independent sweep variable name (default `"time"`, or `"frequency"` for `.AC`).
+    pub sweep_name: String,
+    /// Independent sweep variable kind.
+    pub sweep_kind: ColumnKind,
+    /// Probe columns (excluding the implicit column 0 sweep variable).
     pub columns: Vec<ColumnInfo>,
 }
 
@@ -66,6 +73,8 @@ impl WaveHeader {
             title: title.into(),
             plotname: "Transient Analysis".to_string(),
             job_label: None,
+            sweep_name: "time".to_string(),
+            sweep_kind: ColumnKind::Time,
             columns,
         }
     }

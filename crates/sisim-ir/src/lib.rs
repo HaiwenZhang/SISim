@@ -8,12 +8,18 @@ pub mod job;
 pub mod node;
 pub mod waveform;
 
-pub use analysis::{Analysis, IntegrationMethod, Options, StatEyeConfig, TranAnalysis};
-pub use backend::{Backend, RunStats};
+pub use analysis::{
+    AcAnalysis, AcSweepKind, Analysis, IntegrationMethod, LinConfig, Options, StatEyeConfig,
+    TranAnalysis,
+};
+pub use backend::{Backend, ExtraOutput, RunStats};
 pub use device::{
     Device, DeviceKind, FosterTerm, IbisBufferDev, IbisBufferKind, IbisTerminals, PortDev,
     RlgcLineDev, SParamDev,
 };
-pub use job::{Circuit, ProbeExpr, ProbeSpec, SimJob};
+pub use job::{
+    AcPart, Circuit, MeasureDomain, MeasureOp, MeasureSpec, PrintSpec, ProbeExpr, ProbeSpec,
+    SimJob, WhenRhs,
+};
 pub use node::{NodeId, NodeTable};
 pub use waveform::{LfsrWave, PatSymbol, PatWave, RepeatCount, WaveSample, Waveform};

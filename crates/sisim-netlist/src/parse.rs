@@ -203,6 +203,38 @@ fn parse_dot_cmd(
                 uic,
             }))
         }
+        ".ac" => {
+            let pos: Vec<String> = args
+                .iter()
+                .filter(|f| !matches!(f, Field::KeyVal { .. }))
+                .map(Field::raw_value)
+                .collect();
+            if pos.len() < 4 {
+                diags.push(Diagnostic::error(
+                    E_SYNTAX,
+                    ".AC requires <DEC|OCT|LIN> <npts> <fstart> <fstop>",
+                    origin.clone(),
+                ));
+                return None;
+            }
+            Some(StmtKind::Ac(AcCmd {
+                sweep: pos[0].to_ascii_lowercase(),
+                npts: pos[1].clone(),
+                fstart: pos[2].clone(),
+                fstop: pos[3].clone(),
+            }))
+        }
+        ".lin" => {
+            let mut params = Vec::new();
+            for f in args {
+                match f {
+                    Field::KeyVal { key, val } => params.push((key.clone(), val.clone())),
+                    Field::Word(w) => params.push((w.to_ascii_lowercase(), "1".to_string())),
+                    _ => {}
+                }
+            }
+            Some(StmtKind::Lin(LinCmd { params }))
+        }
         ".param" | ".parameter" => {
             let mut defs = Vec::new();
             for f in args {
@@ -490,44 +522,71 @@ fn parse_probe_cmd(
             }
             Field::Word(w) => {
                 let lower = w.to_ascii_lowercase();
-                if (lower.starts_with("v(") || lower.starts_with("vm(")) && w.ends_with(')') {
-                    let start = w.find('(').unwrap() + 1;
-                    let inner = &w[start..w.len() - 1];
-                    let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
-                    if parts.len() == 1 && !parts[0].is_empty() {
-                        items.push(ProbeItemAst::Voltage {
-                            node_pos: parts[0].to_string(),
-                            node_neg: None,
-                            raw: w.clone(),
-                        });
-                    } else if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-                        items.push(ProbeItemAst::Voltage {
-                            node_pos: parts[0].to_string(),
-                            node_neg: Some(parts[1].to_string()),
-                            raw: w.clone(),
-                        });
-                    } else {
-                        diags.push(Diagnostic::error(
-                            E_SYNTAX,
-                            format!("malformed voltage probe '{w}'"),
-                            origin.clone(),
-                        ));
-                    }
-                } else if lower.starts_with("i(") && w.ends_with(')') {
-                    let inner = w[2..w.len() - 1].trim();
-                    items.push(ProbeItemAst::Current {
-                        device: inner.to_string(),
-                        raw: w.clone(),
-                    });
-                } else if (lower.starts_with("eye(") || lower.starts_with("berc("))
+                if let Some(lp) = lower.find('(')
                     && w.ends_with(')')
                 {
-                    let lp = w.find('(').unwrap();
-                    items.push(ProbeItemAst::StatEye {
-                        func: lower[..lp].to_string(),
-                        arg: w[lp + 1..w.len() - 1].trim().to_string(),
-                        raw: w.clone(),
-                    });
+                    let func = &lower[..lp];
+                    let inner = &w[lp + 1..w.len() - 1];
+                    match func {
+                        "v" | "vm" | "vdb" | "vp" | "vr" | "vi" => {
+                            let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+                            let modifier = if func == "v" {
+                                None
+                            } else {
+                                Some(func.to_string())
+                            };
+                            if parts.len() == 1 && !parts[0].is_empty() {
+                                items.push(ProbeItemAst::Voltage {
+                                    node_pos: parts[0].to_string(),
+                                    node_neg: None,
+                                    modifier,
+                                    raw: w.clone(),
+                                });
+                            } else if parts.len() == 2
+                                && !parts[0].is_empty()
+                                && !parts[1].is_empty()
+                            {
+                                items.push(ProbeItemAst::Voltage {
+                                    node_pos: parts[0].to_string(),
+                                    node_neg: Some(parts[1].to_string()),
+                                    modifier,
+                                    raw: w.clone(),
+                                });
+                            } else {
+                                diags.push(Diagnostic::error(
+                                    E_SYNTAX,
+                                    format!("malformed voltage probe '{w}'"),
+                                    origin.clone(),
+                                ));
+                            }
+                        }
+                        "i" | "im" | "idb" | "ip" | "ir" | "ii" => {
+                            let modifier = if func == "i" {
+                                None
+                            } else {
+                                Some(func.to_string())
+                            };
+                            items.push(ProbeItemAst::Current {
+                                device: inner.trim().to_string(),
+                                modifier,
+                                raw: w.clone(),
+                            });
+                        }
+                        "eye" | "berc" => {
+                            items.push(ProbeItemAst::StatEye {
+                                func: func.to_string(),
+                                arg: inner.trim().to_string(),
+                                raw: w.clone(),
+                            });
+                        }
+                        _ => {
+                            diags.push(Diagnostic::error(
+                                E_SYNTAX,
+                                format!("unrecognized .PROBE item '{w}'"),
+                                origin.clone(),
+                            ));
+                        }
+                    }
                 } else {
                     diags.push(Diagnostic::error(
                         E_SYNTAX,
@@ -892,7 +951,22 @@ fn parse_port_element(
             }
             Field::Word(w) => {
                 let lw = w.to_ascii_lowercase();
-                if matches!(
+                if lw == "ac" {
+                    i += 1;
+                    if i < rest.len() && !matches!(rest[i], Field::KeyVal { .. }) {
+                        params.push(("ac_mag".to_string(), rest[i].raw_value()));
+                        i += 1;
+                    } else {
+                        params.push(("ac_mag".to_string(), "1".to_string()));
+                    }
+                    if i < rest.len()
+                        && let Field::Word(nw) = &rest[i]
+                        && sisim_expr::parse_number(nw).is_ok()
+                    {
+                        params.push(("ac_phase".to_string(), nw.clone()));
+                        i += 1;
+                    }
+                } else if matches!(
                     lw.as_str(),
                     "pulse" | "pwl" | "sin" | "exp" | "lfsr" | "pat"
                 ) {
@@ -949,15 +1023,18 @@ fn parse_source_spec(
                         i += 1;
                     }
                 } else if lw == "ac" {
-                    // Skip AC mag [phase]
                     i += 1;
                     if i < rest.len() && !matches!(rest[i], Field::KeyVal { .. }) {
+                        params.push(("ac_mag".to_string(), rest[i].raw_value()));
                         i += 1;
+                    } else {
+                        params.push(("ac_mag".to_string(), "1".to_string()));
                     }
                     if i < rest.len()
                         && let Field::Word(nw) = &rest[i]
                         && sisim_expr::parse_number(nw).is_ok()
                     {
+                        params.push(("ac_phase".to_string(), nw.clone()));
                         i += 1;
                     }
                 } else if matches!(
