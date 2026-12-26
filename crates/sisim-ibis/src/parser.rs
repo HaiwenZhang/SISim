@@ -141,6 +141,7 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
         Component,
         Package,
         Pin,
+        DiffPin,
         ModelSelector,
         ModelHeader,
         ModelSpec,
@@ -150,9 +151,13 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
         Pulldown,
         PowerClamp,
         GndClamp,
+        IssoPu,
+        IssoPd,
         Ramp,
         RisingWaveform,
         FallingWaveform,
+        CompositeCurrentRising,
+        CompositeCurrentFalling,
         AlgorithmicModel,
         Ignore,
     }
@@ -171,14 +176,22 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
         if let Some(w) = vt.take() {
             if let Some(m) = model.as_mut() {
                 match sec {
-                    Section::RisingWaveform => m.rising_waveforms.push(w),
-                    Section::FallingWaveform => m.falling_waveforms.push(w),
+                    Section::RisingWaveform | Section::CompositeCurrentRising => {
+                        m.rising_waveforms.push(w)
+                    }
+                    Section::FallingWaveform | Section::CompositeCurrentFalling => {
+                        m.falling_waveforms.push(w)
+                    }
                     _ => {}
                 }
             } else if let Some(sm) = submodel.as_mut() {
                 match sec {
-                    Section::RisingWaveform => sm.rising_waveforms.push(w),
-                    Section::FallingWaveform => sm.falling_waveforms.push(w),
+                    Section::RisingWaveform | Section::CompositeCurrentRising => {
+                        sm.rising_waveforms.push(w)
+                    }
+                    Section::FallingWaveform | Section::CompositeCurrentFalling => {
+                        sm.falling_waveforms.push(w)
+                    }
                     _ => {}
                 }
             }
@@ -222,8 +235,15 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
                 .to_ascii_lowercase();
             let rest = stripped[rb + 1..].trim();
 
-            // Flush any open V/T waveform before transitioning
-            if matches!(section, Section::RisingWaveform | Section::FallingWaveform) {
+            // Flush any open V/T waveform before transitioning (unless entering [Composite Current] for it)
+            if matches!(
+                section,
+                Section::RisingWaveform
+                    | Section::FallingWaveform
+                    | Section::CompositeCurrentRising
+                    | Section::CompositeCurrentFalling
+            ) && kw != "composite current"
+            {
                 flush_vt(section, &mut cur_vt, &mut cur_model, &mut cur_submodel);
             }
             if section == Section::ModelSelector
@@ -275,6 +295,9 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
                 }
                 "pin" => {
                     section = Section::Pin;
+                }
+                "diff pin" => {
+                    section = Section::DiffPin;
                 }
                 "model selector" => {
                     flush_active(
@@ -349,6 +372,19 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
                 "pulldown" => section = Section::Pulldown,
                 "power clamp" => section = Section::PowerClamp,
                 "gnd clamp" => section = Section::GndClamp,
+                "isso pu" => section = Section::IssoPu,
+                "isso pd" => section = Section::IssoPd,
+                "composite current" => {
+                    section = match section {
+                        Section::RisingWaveform | Section::CompositeCurrentRising => {
+                            Section::CompositeCurrentRising
+                        }
+                        Section::FallingWaveform | Section::CompositeCurrentFalling => {
+                            Section::CompositeCurrentFalling
+                        }
+                        _ => Section::Ignore,
+                    };
+                }
                 "ramp" => {
                     if let Some(m) = cur_model.as_mut()
                         && m.ramp.is_none()
@@ -448,6 +484,21 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
                     });
                 }
             }
+            Section::DiffPin => {
+                let toks: Vec<&str> = stripped.split_whitespace().collect();
+                if toks.len() >= 2
+                    && let Some(c) = cur_comp.as_mut()
+                {
+                    c.diff_pins.push(DiffPinSpec {
+                        pin: toks[0].to_string(),
+                        inv_pin: toks[1].to_string(),
+                        vdiff: toks.get(2).and_then(|t| parse_ibis_number(t)),
+                        tdelay_typ: toks.get(3).and_then(|t| parse_ibis_number(t)),
+                        tdelay_min: toks.get(4).and_then(|t| parse_ibis_number(t)),
+                        tdelay_max: toks.get(5).and_then(|t| parse_ibis_number(t)),
+                    });
+                }
+            }
             Section::ModelSelector => {
                 if let Some(first) = stripped.split_whitespace().next()
                     && let Some((_, list)) = cur_selector.as_mut()
@@ -495,7 +546,12 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
                     sm.submodel_type = SubmodelType::parse(toks[1]);
                 }
             }
-            Section::Pullup | Section::Pulldown | Section::PowerClamp | Section::GndClamp => {
+            Section::Pullup
+            | Section::Pulldown
+            | Section::PowerClamp
+            | Section::GndClamp
+            | Section::IssoPu
+            | Section::IssoPd => {
                 let toks: Vec<&str> = stripped.split_whitespace().collect();
                 if toks.len() >= 2
                     && let Some(v) = parse_ibis_number(toks[0])
@@ -510,6 +566,8 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
                             Section::Pulldown => m.pulldown.points.push(pt),
                             Section::PowerClamp => m.power_clamp.points.push(pt),
                             Section::GndClamp => m.gnd_clamp.points.push(pt),
+                            Section::IssoPu => m.isso_pu.points.push(pt),
+                            Section::IssoPd => m.isso_pd.points.push(pt),
                             _ => {}
                         }
                     } else if let Some(sm) = cur_submodel.as_mut() {
@@ -605,6 +663,19 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
                                 voltage: parse_triple(&toks[1..]),
                             });
                         }
+                    }
+                }
+            }
+            Section::CompositeCurrentRising | Section::CompositeCurrentFalling => {
+                if let Some(vt) = cur_vt.as_mut() {
+                    let toks: Vec<&str> = stripped.split_whitespace().collect();
+                    if toks.len() >= 2
+                        && let Some(t) = parse_ibis_number(toks[0])
+                    {
+                        vt.composite_current.push(VtPoint {
+                            time: t,
+                            voltage: parse_triple(&toks[1..]),
+                        });
                     }
                 }
             }

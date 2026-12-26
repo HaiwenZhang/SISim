@@ -448,6 +448,101 @@ fn extract_switch_table(
     }
 }
 
+/// Normalized IBIS 5.0+ `[ISSO PU]` / `[ISSO PD]` gate-modulation lookup `K_sso(v_table)`
+/// returning `(factor, dFactor/dv_table)` with `K_sso(0) == 1.0`.
+#[derive(Debug, Clone, Default)]
+struct IssoModTable {
+    pts: Vec<(f64, f64)>,
+}
+
+impl IssoModTable {
+    fn from_raw(raw: Vec<(f64, f64)>) -> Self {
+        if raw.len() < 2 {
+            return Self::default();
+        }
+        let i0 = interp_vt(&raw, 0.0).0;
+        if i0.abs() < 1e-9 {
+            return Self::default();
+        }
+        let pts: Vec<(f64, f64)> = raw
+            .into_iter()
+            .map(|(v, i)| (v, (i / i0).clamp(0.05, 3.0)))
+            .collect();
+        Self { pts }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pts.is_empty()
+    }
+
+    fn eval(&self, v_table: f64) -> (f64, f64) {
+        if self.pts.is_empty() {
+            return (1.0, 0.0);
+        }
+        if v_table <= self.pts[0].0 {
+            return (self.pts[0].1, 0.0);
+        }
+        let last = *self.pts.last().unwrap();
+        if v_table >= last.0 {
+            return (last.1, 0.0);
+        }
+        let idx = self.pts.partition_point(|&(v, _)| v < v_table);
+        let (v0, k0) = self.pts[idx - 1];
+        let (v1, k1) = self.pts[idx];
+        let dv = v1 - v0;
+        let slope = if dv.abs() > 1e-18 {
+            (k1 - k0) / dv
+        } else {
+            0.0
+        };
+        (k0 + slope * (v_table - v0), slope)
+    }
+}
+
+/// Extract net internal bypass/pre-driver supply current `(tau, i_bypass)` from IBIS 5.0+
+/// `[Composite Current]` (subtracting pad-bound pullup current during fixture transition).
+fn extract_bypass_current_table(
+    wfs: &[sisim_ibis::VtWaveform],
+    corner: sisim_ibis::Corner,
+    sw: &SwitchTable,
+    dly: f64,
+    pullup: &PwlIv,
+    v_pu_ref: f64,
+) -> Vec<(f64, f64)> {
+    for wf in wfs {
+        let cc = wf.composite_current_pairs(corner);
+        if cc.len() < 2 {
+            continue;
+        }
+        let vt = wf.corner_pairs(corner);
+        let mut out = Vec::with_capacity(cc.len());
+        for (t_raw, i_comp) in cc {
+            let tau = (t_raw - dly).max(0.0);
+            let (ku, _) = sw.eval(tau);
+            let i_pu_pad = if !vt.is_empty() && !pullup.is_empty() {
+                let (v_pad, _) = interp_vt(&vt, t_raw);
+                ku * (-pullup.eval(v_pu_ref - v_pad).0).max(0.0)
+            } else {
+                0.0
+            };
+            let i_byp = (i_comp - i_pu_pad).max(0.0);
+            if let Some(&(prev_tau, _)) = out.last()
+                && tau <= prev_tau + 1e-16
+            {
+                if let Some(last) = out.last_mut() {
+                    last.1 = i_byp;
+                }
+                continue;
+            }
+            out.push((tau, i_byp));
+        }
+        if out.len() >= 2 {
+            return out;
+        }
+    }
+    Vec::new()
+}
+
 /// Runtime state for one IBIS `B` buffer element.
 #[derive(Debug, Clone)]
 pub struct IbisRuntime {
@@ -480,6 +575,10 @@ pub struct IbisRuntime {
     pulldown: PwlIv,
     power_clamp: PwlIv,
     gnd_clamp: PwlIv,
+    isso_pu: IssoModTable,
+    isso_pd: IssoModTable,
+    rising_bypass_i: Vec<(f64, f64)>,
+    falling_bypass_i: Vec<(f64, f64)>,
     submodels: Vec<RuntimeSubmodel>,
     rising_sw: SwitchTable,
     falling_sw: SwitchTable,
@@ -525,6 +624,8 @@ impl IbisRuntime {
         let pulldown = PwlIv::new(model.pulldown.corner_pairs(corner), true);
         let power_clamp = PwlIv::new(model.power_clamp.corner_pairs(corner), false);
         let gnd_clamp = PwlIv::new(model.gnd_clamp.corner_pairs(corner), true);
+        let isso_pu = IssoModTable::from_raw(model.isso_pu.corner_pairs(corner));
+        let isso_pd = IssoModTable::from_raw(model.isso_pd.corner_pairs(corner));
         let submodels: Vec<RuntimeSubmodel> = model
             .submodels
             .iter()
@@ -568,12 +669,38 @@ impl IbisRuntime {
             v_gc_ref,
             c_comp,
         );
-        let dly_r_est = compute_vt_initial_delay(&model.rising_waveforms, corner);
-        let dly_f_est = compute_vt_initial_delay(&model.falling_waveforms, corner);
-        let active_end_r = compute_vt_active_end(&model.rising_waveforms, corner);
-        let active_end_f = compute_vt_active_end(&model.falling_waveforms, corner);
+        let dly_r_est = dev
+            .rm_dly_rwf
+            .unwrap_or_else(|| compute_vt_initial_delay(&model.rising_waveforms, corner));
+        let dly_f_est = dev
+            .rm_dly_fwf
+            .unwrap_or_else(|| compute_vt_initial_delay(&model.falling_waveforms, corner));
+        let active_end_r = dev
+            .rm_tail_rwf
+            .map(|rt| (raw_rising_sw.t_end() - rt).max(dly_r_est + 2e-12))
+            .or_else(|| compute_vt_active_end(&model.rising_waveforms, corner));
+        let active_end_f = dev
+            .rm_tail_fwf
+            .map(|rt| (raw_falling_sw.t_end() - rt).max(dly_f_est + 2e-12))
+            .or_else(|| compute_vt_active_end(&model.falling_waveforms, corner));
         let (rising_dly, rising_sw) = raw_rising_sw.trim_window(dly_r_est, active_end_r, true);
         let (falling_dly, falling_sw) = raw_falling_sw.trim_window(dly_f_est, active_end_f, false);
+        let rising_bypass_i = extract_bypass_current_table(
+            &model.rising_waveforms,
+            corner,
+            &rising_sw,
+            rising_dly,
+            &pullup,
+            v_pu_ref,
+        );
+        let falling_bypass_i = extract_bypass_current_table(
+            &model.falling_waveforms,
+            corner,
+            &falling_sw,
+            falling_dly,
+            &pullup,
+            v_pu_ref,
+        );
 
         let need_sup = |opt: Option<NodeId>, vref: f64| -> Option<(NodeId, f64)> {
             if !dev.power_on {
@@ -648,6 +775,10 @@ impl IbisRuntime {
             pulldown,
             power_clamp,
             gnd_clamp,
+            isso_pu,
+            isso_pd,
+            rising_bypass_i,
+            falling_bypass_i,
             submodels,
             rising_sw,
             falling_sw,
@@ -1082,35 +1213,93 @@ impl IbisRuntime {
 
         let (ku, kd) = self.compute_ku_kd(sol, t, is_dc);
 
-        // 2. Pulldown: I_into_pad = Kd * I_pd(V_pad - V_pd), flows pad -> nd_pd
+        // IBIS 5.0+ power-aware gate modulation `[ISSO PU]` / `[ISSO PD]`
+        let (k_sso_pu, dk_sso_pu_dvpu) = if !self.isso_pu.is_empty() && self.sup_pu.is_none() {
+            let (k, dk_dvtab) = self.isso_pu.eval(self.v_pu_ref * src_scale - v_pu);
+            (k, -dk_dvtab)
+        } else {
+            (1.0, 0.0)
+        };
+        let (k_sso_pd, dk_sso_pd_dvpd) = if !self.isso_pd.is_empty() && self.sup_pd.is_none() {
+            let (k, dk_dvtab) = self.isso_pd.eval(v_pd - self.v_pd_ref * src_scale);
+            (k, dk_dvtab)
+        } else {
+            (1.0, 0.0)
+        };
+
+        // 2. Pulldown: I_into_pad = K_sso_pd(V_pd) * Kd * I_pd(V_pad - V_pd), flows pad -> nd_pd
         if kd > 0.0 && !self.pulldown.is_empty() {
             let v_tab = v_pad - v_pd;
             let (i_raw, g_raw) = self.pulldown.eval(v_tab);
+            let kd_eff = kd * k_sso_pd;
             Self::stamp_nonlinear_branch(
                 tb,
                 rhs,
                 self.nd_pad,
                 nd_pd,
                 v_tab,
-                kd * i_raw,
-                kd * g_raw,
+                kd_eff * i_raw,
+                kd_eff * g_raw,
             );
+            if dk_sso_pd_dvpd.abs() > 1e-18 && !nd_pd.is_ground() {
+                let gm_rail = dk_sso_pd_dvpd * kd * i_raw;
+                let i_pd = nd_pd.index() - 1;
+                if !self.nd_pad.is_ground() {
+                    let i_pad = self.nd_pad.index() - 1;
+                    tb.add(i_pad, i_pd, gm_rail);
+                    rhs[i_pad] += gm_rail * v_pd;
+                }
+                tb.add(i_pd, i_pd, -gm_rail);
+                rhs[i_pd] -= gm_rail * v_pd;
+            }
         }
 
-        // 3. Pullup: I_into_pad = Ku * I_pu(V_pu - V_pad), flows pad -> nd_pu;
-        //    d(I_into_pad)/d(V_pad - V_pu) = -Ku * dI_pu/dV_table >= 0
+        // 3. Pullup: I_into_pad = K_sso_pu(V_pu) * Ku * I_pu(V_pu - V_pad), flows pad -> nd_pu;
         if ku > 0.0 && !self.pullup.is_empty() {
             let v_tab = v_pu - v_pad;
             let (i_raw, g_raw) = self.pullup.eval(v_tab);
+            let ku_eff = ku * k_sso_pu;
             Self::stamp_nonlinear_branch(
                 tb,
                 rhs,
                 self.nd_pad,
                 nd_pu,
                 v_pad - v_pu,
-                ku * i_raw,
-                -ku * g_raw,
+                ku_eff * i_raw,
+                -ku_eff * g_raw,
             );
+            if dk_sso_pu_dvpu.abs() > 1e-18 && !nd_pu.is_ground() {
+                let gm_rail = dk_sso_pu_dvpu * ku * i_raw;
+                let i_pu = nd_pu.index() - 1;
+                if !self.nd_pad.is_ground() {
+                    let i_pad = self.nd_pad.index() - 1;
+                    tb.add(i_pad, i_pu, gm_rail);
+                    rhs[i_pad] += gm_rail * v_pu;
+                }
+                tb.add(i_pu, i_pu, -gm_rail);
+                rhs[i_pu] -= gm_rail * v_pu;
+            }
+        }
+
+        // 3b. IBIS 5.0+ `[Composite Current]` net internal bypass/pre-driver supply current
+        if !is_dc && self.trial_in_transition && nd_pu != nd_pd && self.sup_pu.is_none() {
+            let tbl = if self.trial_rising {
+                &self.rising_bypass_i
+            } else {
+                &self.falling_bypass_i
+            };
+            if !tbl.is_empty() {
+                let tau = (t - self.trial_trig_time).max(0.0);
+                let i_byp = interp_vt(tbl, tau).0 * k_sso_pu;
+                if i_byp.abs() > 1e-15 {
+                    if !nd_pu.is_ground() {
+                        rhs[nd_pu.index() - 1] -= i_byp;
+                    }
+                    if !nd_pd.is_ground() {
+                        rhs[nd_pd.index() - 1] += i_byp;
+                    }
+                }
+            }
         }
 
         // 4. GND Clamp: always active, flows pad -> nd_gc

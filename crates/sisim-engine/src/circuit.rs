@@ -259,6 +259,9 @@ impl EngineCircuit {
         for dev in &job.circuit.devices {
             match &dev.kind {
                 DeviceKind::RlgcLine(w) => {
+                    if crate::tline_w::is_dispersive_wline(w) {
+                        continue;
+                    }
                     let max_lc = (0..w.n_lines)
                         .map(|i| {
                             let lii = w.l0[i * w.n_lines + i].max(0.0);
@@ -331,6 +334,14 @@ impl EngineCircuit {
         let mut foster = FosterBank::new();
         let mut ideal_tlines = Vec::new();
         let mut sp_plans: Vec<(String, Origin, &SParamDev, usize)> = Vec::new();
+        type WSpPlan<'a> = (
+            String,
+            Origin,
+            Vec<(NodeId, NodeId)>,
+            &'a RlgcLineDev,
+            usize,
+        );
+        let mut w_sp_plans: Vec<WSpPlan<'_>> = Vec::new();
         let mut branch_by_name: HashMap<String, usize> = HashMap::new();
         let mut warnings = Vec::new();
         let mut errors = Vec::new();
@@ -593,7 +604,26 @@ impl EngineCircuit {
                         });
                     }
                 }
-                DeviceKind::RlgcLine(_) | DeviceKind::IbisBuffer(_) => {}
+                DeviceKind::RlgcLine(w) => {
+                    if crate::tline_w::is_dispersive_wline(w) {
+                        let mut ports = Vec::with_capacity(2 * w.n_lines);
+                        for &nl in &w.left_nodes {
+                            ports.push((nl, w.left_ref));
+                        }
+                        for &nr in &w.right_nodes {
+                            ports.push((nr, w.right_ref));
+                        }
+                        let mut first_br = 0usize;
+                        for k in 0..ports.len() {
+                            let br = alloc_branch(format!("i({}:p{})", dev.name, k + 1));
+                            if k == 0 {
+                                first_br = br;
+                            }
+                        }
+                        w_sp_plans.push((dev.name.clone(), dev.origin.clone(), ports, w, first_br));
+                    }
+                }
+                DeviceKind::IbisBuffer(_) => {}
             }
         }
 
@@ -610,19 +640,76 @@ impl EngineCircuit {
                 .map(|(name, _, sp, first_br)| SParamRuntime::build(name.clone(), sp, *first_br))
                 .collect()
         };
-        let mut sparams = Vec::with_capacity(sp_results.len());
+        let mut sparams = Vec::with_capacity(sp_results.len() + w_sp_plans.len());
         for ((name, origin, _, _), res) in sp_plans.into_iter().zip(sp_results) {
             match res {
                 Ok(rt) => {
-                    if rt.model.report.passivity.enforced {
+                    if rt.delayed.base.report.passivity.enforced {
                         warnings.push(Diagnostic::warning(
                             W_PASSIVITY_ENFORCED,
                             format!(
                                 "S-parameter '{}' rational model passivity enforced (max singular value {:.4} -> {:.4}, fit RMS {:.2e})",
                                 name,
-                                rt.model.report.passivity.initial_max_sigma,
-                                rt.model.report.passivity.final_max_sigma,
-                                rt.model.report.rms_error
+                                rt.delayed.base.report.passivity.initial_max_sigma,
+                                rt.delayed.base.report.passivity.final_max_sigma,
+                                rt.delayed.base.report.rms_error
+                            ),
+                            origin,
+                        ));
+                    }
+                    sparams.push(rt);
+                }
+                Err(msg) => {
+                    errors.push(Diagnostic::error(E_FIT_FAILED, msg, origin));
+                }
+            }
+        }
+
+        // Compile dispersive W-lines into exact causal delayed passive SParamRuntime macromodels
+        let w_sp_results: Vec<Result<SParamRuntime, String>> =
+            if par_enabled() && w_sp_plans.len() > 1 {
+                w_sp_plans
+                    .par_iter()
+                    .map(|(name, _, ports, w, first_br)| {
+                        let net = crate::tline_w::synthesize_wline_network(w, 50.0, tstep_hint);
+                        SParamRuntime::build_from_network(
+                            name.clone(),
+                            ports,
+                            &net,
+                            None,
+                            sisim_fit::DelayHandleMode::On,
+                            *first_br,
+                        )
+                    })
+                    .collect()
+            } else {
+                w_sp_plans
+                    .iter()
+                    .map(|(name, _, ports, w, first_br)| {
+                        let net = crate::tline_w::synthesize_wline_network(w, 50.0, tstep_hint);
+                        SParamRuntime::build_from_network(
+                            name.clone(),
+                            ports,
+                            &net,
+                            None,
+                            sisim_fit::DelayHandleMode::On,
+                            *first_br,
+                        )
+                    })
+                    .collect()
+            };
+        for ((name, origin, _, _, _), res) in w_sp_plans.into_iter().zip(w_sp_results) {
+            match res {
+                Ok(rt) => {
+                    if rt.delayed.base.report.passivity.enforced {
+                        warnings.push(Diagnostic::warning(
+                            W_PASSIVITY_ENFORCED,
+                            format!(
+                                "Dispersive W-line '{}' passivity enforced (max sigma {:.4} -> {:.4}, fit RMS {:.2e})",
+                                name,
+                                rt.delayed.base.report.passivity.initial_max_sigma,
+                                rt.delayed.base.report.passivity.final_max_sigma,
+                                rt.delayed.base.report.rms_error
                             ),
                             origin,
                         ));
@@ -1266,8 +1353,8 @@ impl EngineCircuit {
         }
     }
 
-    /// Precompute step-size-dependent history quantities once per trial time step `h`.
-    pub fn prepare_tran_step(&mut self, h: f64) {
+    /// Precompute step-size-dependent history quantities once per trial time step `(t_next, h)`.
+    pub fn prepare_tran_step(&mut self, t_next: f64, h: f64) {
         if par_enabled() && !self.foster.is_empty() && !self.sparams.is_empty() {
             let foster = &mut self.foster;
             let sparams = &mut self.sparams;
@@ -1275,14 +1362,14 @@ impl EngineCircuit {
                 || foster.prepare_step(h),
                 || {
                     for sp in sparams {
-                        sp.prepare_step(h);
+                        sp.prepare_step(t_next, h);
                     }
                 },
             );
         } else {
             self.foster.prepare_step(h);
             for sp in &mut self.sparams {
-                sp.prepare_step(h);
+                sp.prepare_step(t_next, h);
             }
         }
     }
@@ -1520,7 +1607,7 @@ impl EngineCircuit {
             tl.accept_step(t_new, sol_new);
         }
         for sp in &mut self.sparams {
-            sp.accept_step(sol_new);
+            sp.accept_step(t_new, sol_new);
         }
         for ib in &mut self.ibis {
             ib.accept_step();

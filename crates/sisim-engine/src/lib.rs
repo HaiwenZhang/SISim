@@ -12,6 +12,7 @@ pub mod parallel;
 pub mod sparam;
 pub mod stateye;
 pub mod tline_ideal;
+pub mod tline_w;
 pub mod tran;
 
 use sisim_ir::{Analysis, Backend, RunStats, SimJob};

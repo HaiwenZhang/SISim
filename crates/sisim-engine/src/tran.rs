@@ -251,7 +251,7 @@ pub fn run_tran(
                 _ => false,
             });
 
-        circuit.prepare_tran_step(h);
+        circuit.prepare_tran_step(t_next, h);
         sol_trial.copy_from_slice(&sol);
 
         let step_res = solve_tran_step(

@@ -25,6 +25,17 @@ pub struct FosterTerm {
     pub pole_im: f64,
 }
 
+/// One frequency sample of tabulated multiconductor RLGC matrices (`MODELTYPE=TABLE` / `FieldSolver`).
+#[derive(Debug, Clone)]
+pub struct RlgcTablePoint {
+    pub freq_hz: f64,
+    /// Per-unit-length symmetric `N x N` matrices (row-major).
+    pub r: Vec<f64>,
+    pub l: Vec<f64>,
+    pub g: Vec<f64>,
+    pub c: Vec<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RlgcLineDev {
     pub n_lines: usize,
@@ -41,6 +52,19 @@ pub struct RlgcLineDev {
     /// Optional frequency-dependent skin-effect `Rs` (Ohm/(m*sqrt(Hz))) and dielectric `Gd` (S/(m*Hz)).
     pub rs: Option<Vec<f64>>,
     pub gd: Option<Vec<f64>>,
+    /// Optional frequency-tabulated RLGC matrices (`MODELTYPE=TABLE` or `MODELTYPE=FieldSolver`).
+    pub table: Option<Vec<RlgcTablePoint>>,
+    /// Reference frequency `f_gd` (Hz) for causal Djordjevic-Sarkar dielectric dispersion (default 1 GHz).
+    pub fgd: Option<f64>,
+}
+
+/// Propagation delay handling mode for S-parameter macromodel fitting (`DELAYHANDLE=AUTO|ON|OFF`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SParamDelayMode {
+    #[default]
+    Auto,
+    On,
+    Off,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +73,7 @@ pub struct SParamDev {
     pub ports: Vec<(NodeId, NodeId)>,
     pub network: Arc<Network>,
     pub z0_override: Option<f64>,
+    pub delay_mode: SParamDelayMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +110,11 @@ pub struct IbisBufferDev {
     pub power_on: bool,
     /// Optional package RLC (R, L, C) if requested via `PACKAGE=ON`.
     pub package_rlc: Option<(f64, f64, f64)>,
+    /// Explicit V-T initial delay / flat-tail trimming overrides (`rm_dly_rwf/fwf`, `rm_tail_rwf/fwf`).
+    pub rm_dly_rwf: Option<f64>,
+    pub rm_dly_fwf: Option<f64>,
+    pub rm_tail_rwf: Option<f64>,
+    pub rm_tail_fwf: Option<f64>,
 }
 
 #[derive(Debug, Clone)]

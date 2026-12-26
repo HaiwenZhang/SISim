@@ -15,7 +15,7 @@ pub use analysis::{
 pub use backend::{Backend, ExtraOutput, RunStats};
 pub use device::{
     Device, DeviceKind, FosterTerm, IbisBufferDev, IbisBufferKind, IbisTerminals, PortDev,
-    RlgcLineDev, SParamDev,
+    RlgcLineDev, RlgcTablePoint, SParamDelayMode, SParamDev,
 };
 pub use job::{
     AcPart, Circuit, MeasureDomain, MeasureOp, MeasureSpec, PrintSpec, ProbeExpr, ProbeSpec,

@@ -84,6 +84,7 @@ type AcSparamEntry = (
     Vec<f64>,
     Vec<usize>,
 );
+type AcWLineEntry = (Vec<(NodeId, NodeId)>, sisim_ir::RlgcLineDev, Vec<usize>);
 type FreqSolveRes = Result<(Vec<f64>, Option<Vec<C64>>), Box<Diagnostic>>;
 
 struct AcCircuit {
@@ -102,6 +103,7 @@ struct AcCircuit {
     fosters: Vec<AcFosterEntry>,
     ideal_tlines: Vec<AcTlineEntry>,
     sparams: Vec<AcSparamEntry>,
+    wlines: Vec<AcWLineEntry>,
     ports: Vec<AcPortEntry>,
     gshunt: f64,
 }
@@ -115,37 +117,19 @@ impl AcCircuit {
             id
         };
 
-        // Pre-allocate internal nodes for W-lines (lumped ladder fallback for AC) and IBIS package
-        let mut w_chains: Vec<(usize, &sisim_ir::RlgcLineDev, Vec<Vec<NodeId>>)> = Vec::new();
+        // Pre-allocate internal nodes for IBIS package parasitics (W-lines use exact S_W(jw) port stamping)
         let mut ibis_pkg: Vec<(usize, NodeId, Option<NodeId>, f64, f64, f64)> = Vec::new();
         for (idx, dev) in job.circuit.devices.iter().enumerate() {
-            match &dev.kind {
-                DeviceKind::RlgcLine(w) => {
-                    let n_sec = 32usize;
-                    let mut chain = Vec::with_capacity(n_sec + 1);
-                    chain.push(w.left_nodes.clone());
-                    for _ in 1..n_sec {
-                        let mut row = Vec::with_capacity(w.n_lines);
-                        for _ in 0..w.n_lines {
-                            row.push(alloc_node());
-                        }
-                        chain.push(row);
-                    }
-                    chain.push(w.right_nodes.clone());
-                    w_chains.push((idx, w, chain));
-                }
-                DeviceKind::IbisBuffer(ib) => {
-                    if let Some((r_pkg, l_pkg, c_pkg)) = ib.package_rlc {
-                        let die = alloc_node();
-                        let mid = if r_pkg > 0.0 && l_pkg > 0.0 {
-                            Some(alloc_node())
-                        } else {
-                            None
-                        };
-                        ibis_pkg.push((idx, die, mid, r_pkg, l_pkg, c_pkg));
-                    }
-                }
-                _ => {}
+            if let DeviceKind::IbisBuffer(ib) = &dev.kind
+                && let Some((r_pkg, l_pkg, c_pkg)) = ib.package_rlc
+            {
+                let die = alloc_node();
+                let mid = if r_pkg > 0.0 && l_pkg > 0.0 {
+                    Some(alloc_node())
+                } else {
+                    None
+                };
+                ibis_pkg.push((idx, die, mid, r_pkg, l_pkg, c_pkg));
             }
         }
 
@@ -170,6 +154,7 @@ impl AcCircuit {
         let mut fosters = Vec::new();
         let mut ideal_tlines = Vec::new();
         let mut sparams = Vec::new();
+        let mut wlines = Vec::new();
         let mut ports = Vec::new();
         let mut branch_by_name: HashMap<String, usize> = HashMap::new();
 
@@ -386,73 +371,16 @@ impl AcCircuit {
                     }
                     ibis_idx += 1;
                 }
-                DeviceKind::RlgcLine(_) => {}
-            }
-        }
-
-        // Expand W-line chains
-        for (_, w, chain) in w_chains {
-            let n_sec = chain.len() - 1;
-            let dz = w.length / (n_sec as f64);
-            let nl = w.n_lines;
-            for s in 0..n_sec {
-                let mut sec_inds = Vec::with_capacity(nl);
-                for line in 0..nl {
-                    let n_l = chain[s][line];
-                    let n_r = chain[s + 1][line];
-                    let r_ii = w.r0[line * nl + line] * dz;
-                    let l_ii = w.l0[line * nl + line] * dz;
-                    let br = alloc_br();
-                    let ind_idx = inductors.len();
-                    inductors.push((n_l, n_r, l_ii, br));
-                    sec_inds.push(ind_idx);
-                    if r_ii > 0.0 {
-                        // Add series resistance via small-signal note: stamped directly in inductor row below?
-                        // Simpler: stamp extra series resistor isn't needed if we keep series R+L;
-                        // here split node would add extra nodes, so we fold R directly on diagonal or shunt:
-                        // Use parallel lossy approximation only if r_ii > 0 -> better: fold into V-branch below.
-                        let _ = r_ii;
+                DeviceKind::RlgcLine(w) => {
+                    let mut w_ports = Vec::with_capacity(2 * w.n_lines);
+                    for &n_l in &w.left_nodes {
+                        w_ports.push((n_l, w.left_ref));
                     }
-                }
-                for i in 0..nl {
-                    for j in (i + 1)..nl {
-                        let m_ij = w.l0[i * nl + j] * dz;
-                        if m_ij.abs() > 1e-30 {
-                            pending_mutuals.push((String::new(), String::new(), 0.0));
-                            let _ = pending_mutuals.pop();
-                            let _ = (sec_inds[i], sec_inds[j], m_ij);
-                        }
+                    for &n_r in &w.right_nodes {
+                        w_ports.push((n_r, w.right_ref));
                     }
-                }
-            }
-            for (s, nodes_s) in chain.iter().enumerate() {
-                let wt = if s == 0 || s == n_sec { 0.5 * dz } else { dz };
-                let r_ref = if s == 0 { w.left_ref } else { w.right_ref };
-                for i in 0..nl {
-                    let mut c_self = w.c0[i * nl + i] * wt;
-                    let mut g_self = w.g0[i * nl + i] * wt;
-                    for j in 0..nl {
-                        if i != j {
-                            let c_ij = -w.c0[i * nl + j] * wt;
-                            let g_ij = -w.g0[i * nl + j] * wt;
-                            c_self -= c_ij;
-                            g_self -= g_ij;
-                            if j > i {
-                                if c_ij.abs() > 1e-30 {
-                                    capacitors.push((nodes_s[i], nodes_s[j], c_ij));
-                                }
-                                if g_ij.abs() > 1e-30 {
-                                    resistors.push((nodes_s[i], nodes_s[j], g_ij));
-                                }
-                            }
-                        }
-                    }
-                    if c_self.abs() > 1e-30 {
-                        capacitors.push((nodes_s[i], r_ref, c_self));
-                    }
-                    if g_self.abs() > 1e-30 {
-                        resistors.push((nodes_s[i], r_ref, g_self));
-                    }
+                    let brs: Vec<usize> = (0..w_ports.len()).map(|_| alloc_br()).collect();
+                    wlines.push((w_ports, w.clone(), brs));
                 }
             }
         }
@@ -495,6 +423,7 @@ impl AcCircuit {
             fosters,
             ideal_tlines,
             sparams,
+            wlines,
             ports,
             gshunt: job.options.gshunt.max(job.options.gmin),
         }
@@ -777,6 +706,49 @@ impl AcCircuit {
                     let br_j = brs[j];
                     let cv_j = -skj.scale_f64(inv_2sz[j]);
                     let ci_j = -skj.scale_f64(half_sz[j]);
+                    if !jp.is_ground() {
+                        tb.add(br_k, jp.index() - 1, cv_j);
+                    }
+                    if !jn.is_ground() {
+                        tb.add(br_k, jn.index() - 1, -cv_j);
+                    }
+                    tb.add(br_k, br_j, ci_j);
+                }
+            }
+        }
+
+        // Exact dispersive multiconductor W-line frequency-domain stamp: b - S_W(jw)*a = 0
+        for (w_ports, w_dev, brs) in &self.wlines {
+            let p = w_ports.len();
+            let z0 = 50.0_f64;
+            let s_mat = crate::tline_w::eval_wline_sparam(w_dev, freq_hz, z0);
+            let inv_2sz = 0.5 / z0.sqrt();
+            let half_sz = 0.5 * z0.sqrt();
+            let cv_k = Complex64::from_f64(inv_2sz);
+            let ci_k = Complex64::from_f64(half_sz);
+
+            for k in 0..p {
+                let (np, nn) = w_ports[k];
+                let br_k = brs[k];
+                if !np.is_ground() {
+                    tb.add(np.index() - 1, br_k, Complex64::ONE);
+                    tb.add(br_k, np.index() - 1, cv_k);
+                }
+                if !nn.is_ground() {
+                    tb.add(nn.index() - 1, br_k, -Complex64::ONE);
+                    tb.add(br_k, nn.index() - 1, -cv_k);
+                }
+                tb.add(br_k, br_k, -ci_k);
+
+                for j in 0..p {
+                    let skj = s_mat[k * p + j];
+                    if skj.abs() == 0.0 {
+                        continue;
+                    }
+                    let (jp, jn) = w_ports[j];
+                    let br_j = brs[j];
+                    let cv_j = -skj.scale_f64(inv_2sz);
+                    let ci_j = -skj.scale_f64(half_sz);
                     if !jp.is_ground() {
                         tb.add(br_k, jp.index() - 1, cv_j);
                     }

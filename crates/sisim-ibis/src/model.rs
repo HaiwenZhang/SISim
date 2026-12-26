@@ -188,6 +188,9 @@ pub struct IbisSubmodel {
     pub pulldown: IvTable,
     pub power_clamp: IvTable,
     pub gnd_clamp: IvTable,
+    /// Optional IBIS 5.0+ `[ISSO PU]` and `[ISSO PD]` power-aware gate-modulation tables.
+    pub isso_pu: IvTable,
+    pub isso_pd: IvTable,
     pub ramp: Option<RampSpec>,
     pub rising_waveforms: Vec<VtWaveform>,
     pub falling_waveforms: Vec<VtWaveform>,
@@ -203,6 +206,8 @@ impl IbisSubmodel {
             pulldown: IvTable::default(),
             power_clamp: IvTable::default(),
             gnd_clamp: IvTable::default(),
+            isso_pu: IvTable::default(),
+            isso_pd: IvTable::default(),
             ramp: None,
             rising_waveforms: Vec::new(),
             falling_waveforms: Vec::new(),
@@ -267,6 +272,8 @@ pub struct VtWaveform {
     pub l_dut: Option<f64>,
     pub c_dut: Option<f64>,
     pub points: Vec<VtPoint>,
+    /// Optional IBIS 5.0+ `[Composite Current]` (time, current) table associated with this V-T waveform.
+    pub composite_current: Vec<VtPoint>,
 }
 
 impl VtWaveform {
@@ -275,6 +282,16 @@ impl VtWaveform {
             .points
             .iter()
             .filter_map(|p| p.voltage.get(corner).map(|v| (p.time, v)))
+            .collect();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pts
+    }
+
+    pub fn composite_current_pairs(&self, corner: Corner) -> Vec<(f64, f64)> {
+        let mut pts: Vec<(f64, f64)> = self
+            .composite_current
+            .iter()
+            .filter_map(|p| p.voltage.get(corner).map(|i| (p.time, i)))
             .collect();
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
         pts
@@ -319,12 +336,23 @@ pub struct PinSpec {
     pub c_pin: Option<f64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DiffPinSpec {
+    pub pin: String,
+    pub inv_pin: String,
+    pub vdiff: Option<f64>,
+    pub tdelay_typ: Option<f64>,
+    pub tdelay_min: Option<f64>,
+    pub tdelay_max: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ComponentSpec {
     pub name: String,
     pub manufacturer: String,
     pub package: PackageSpec,
     pub pins: Vec<PinSpec>,
+    pub diff_pins: Vec<DiffPinSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -363,6 +391,9 @@ pub struct IbisModel {
     pub pulldown: IvTable,
     pub power_clamp: IvTable,
     pub gnd_clamp: IvTable,
+    /// Optional IBIS 5.0+ `[ISSO PU]` and `[ISSO PD]` power-aware gate-modulation tables.
+    pub isso_pu: IvTable,
+    pub isso_pd: IvTable,
     pub ramp: Option<RampSpec>,
     pub rising_waveforms: Vec<VtWaveform>,
     pub falling_waveforms: Vec<VtWaveform>,
@@ -400,6 +431,8 @@ impl IbisModel {
             pulldown: IvTable::default(),
             power_clamp: IvTable::default(),
             gnd_clamp: IvTable::default(),
+            isso_pu: IvTable::default(),
+            isso_pd: IvTable::default(),
             ramp: None,
             rising_waveforms: Vec::new(),
             falling_waveforms: Vec::new(),

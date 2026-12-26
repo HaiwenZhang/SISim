@@ -536,6 +536,17 @@ pub fn run_job_with_sink(
     backend.run(job, sink)
 }
 
+/// Assess IEEE 370-2020 passivity, reciprocity, and causality quality metrics on a Touchstone file.
+pub fn assess_touchstone_quality(
+    input: &Path,
+    z0_override: Option<f64>,
+) -> Result<sisim_fit::NetworkQualityReport, String> {
+    let net = sisim_touchstone::parse_file(input)
+        .map_err(|e| format!("failed to parse Touchstone '{}': {e}", input.display()))?;
+    sisim_fit::assess_network_quality(&net, z0_override)
+        .map_err(|e| format!("quality check failed for '{}': {e}", input.display()))
+}
+
 /// Fit a Touchstone `.sNp` file via Fast Relaxed Vector Fitting with passivity enforcement
 /// and synthesize a standalone broadband SPICE `.SUBCKT` equivalent circuit file.
 pub fn convert_touchstone_to_spice(
@@ -1004,6 +1015,212 @@ pub unsafe extern "C" fn AMI_Close(_ami_memory: *mut c_void) -> c_long {
         assert!(
             heye_eq > 30e-12 && veye_eq > 0.1,
             "eq h={heye_eq} v={veye_eq}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn milestone3_dispersive_wline_deembed_and_power_aware_ibis() {
+        let tmp_dir = std::env::temp_dir().join(format!("sisim_m3_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let out_dir = tmp_dir.join("out");
+
+        // 1. Dispersive W-line (Rs skin effect + Gd Djordjevic-Sarkar) in .AC and .TRAN
+        let w_ac_deck = tmp_dir.join("w_disp_ac.sp");
+        fs::write(
+            &w_ac_deck,
+            "* Dispersive W-line AC attenuation test\n\
+             P1 n1 0 PORT=1 Z0=50\n\
+             W1 n1 0 n2 0 N=1 L=0.1 RLGCMODEL=wmod\n\
+             .model wmod W MODELTYPE=RLGC N=1 L0=250n C0=100p R0=5.0 G0=0 Rs=2e-3 Gd=1e-11\n\
+             P2 n2 0 PORT=2 Z0=50\n\
+             .lin sparcalc=1 filename=w_disp format=ri\n\
+             .ac lin 11 100meg 10g\n\
+             .end\n",
+        )
+        .unwrap();
+        let _ = run_netlist(
+            &w_ac_deck,
+            &RunConfig {
+                out_dir: Some(out_dir.join("w_ac")),
+                threads: 2,
+                ..RunConfig::default()
+            },
+        )
+        .expect("dispersive W-line AC/.LIN should succeed");
+        let w_s2p = out_dir.join("w_ac/w_disp.s2p");
+        assert!(w_s2p.exists());
+        let q = assess_touchstone_quality(&w_s2p, None).expect("quality assessment");
+        assert!(
+            q.passivity_pass && q.reciprocity_pass,
+            "{}",
+            q.format_summary()
+        );
+        let w_net = sisim_touchstone::parse_file(&w_s2p).unwrap();
+        let s21_lo = w_net.get(0, 1, 0);
+        let s21_hi = w_net.get(w_net.freqs_hz.len() - 1, 1, 0);
+        assert!(
+            s21_hi.norm() < s21_lo.norm() && s21_hi.norm() > 0.3,
+            "expected frequency-dependent skin+dielectric attenuation: lo={} hi={}",
+            s21_lo.norm(),
+            s21_hi.norm()
+        );
+
+        // Transient step through the same dispersive W-line (uses DVF delayed passive SParamRuntime)
+        let w_tran_deck = tmp_dir.join("w_disp_tran.sp");
+        fs::write(
+            &w_tran_deck,
+            "* Dispersive W-line TRAN step test\n\
+             V1 src 0 PWL(0 0 100p 0 150p 1.0 3n 1.0)\n\
+             Rs src n1 50\n\
+             W1 n1 0 n2 0 N=1 L=0.1 RLGCMODEL=wmod\n\
+             .model wmod W MODELTYPE=RLGC N=1 L0=250n C0=100p R0=5.0 G0=0 Rs=2e-3 Gd=1e-11\n\
+             Rl n2 0 50\n\
+             .tran 10p 2.5n\n\
+             .measure tran t_arr WHEN v(n2)=0.25 RISE=1\n\
+             .measure tran v_end FIND v(n2) AT=2.4n\n\
+             .end\n",
+        )
+        .unwrap();
+        let res_wtran = run_netlist(
+            &w_tran_deck,
+            &RunConfig {
+                out_dir: Some(out_dir.join("w_tran")),
+                threads: 2,
+                ..RunConfig::default()
+            },
+        )
+        .expect("dispersive W-line TRAN should succeed");
+        let t_arr = res_wtran.measurements[0]
+            .iter()
+            .find(|r| r.name == "t_arr")
+            .and_then(|r| r.value)
+            .expect("t_arr");
+        let v_end = res_wtran.measurements[0]
+            .iter()
+            .find(|r| r.name == "v_end")
+            .and_then(|r| r.value)
+            .expect("v_end");
+        assert!(
+            (t_arr - 625e-12).abs() < 80e-12,
+            "expected t_arr ~ 625 ps, got {t_arr}"
+        );
+        assert!(
+            (v_end - 0.4975).abs() < 0.02,
+            "expected v_end ~ 0.4975 V, got {v_end}"
+        );
+
+        // 2. Power-Aware IBIS 5.0+ ([ISSO PU], [ISSO PD], [Composite Current]) driving inductive VDD rail
+        let ibs_path = tmp_dir.join("pa_driver.ibs");
+        fs::write(
+            &ibs_path,
+            "[IBIS Ver] 5.1\n\
+             [File Name] pa_driver.ibs\n\
+             [Component] PA_CHIP\n\
+             [Manufacturer] SISim\n\
+             [Package]\n\
+             R_pkg 0.0 0.0 0.0\n\
+             L_pkg 0.0 0.0 0.0\n\
+             C_pkg 0.0 0.0 0.0\n\
+             [Pin] signal_name model_name\n\
+             1 DQ0 PA_DRV\n\
+             [Diff Pin] inv_pin vdiff tdelay_typ tdelay_min tdelay_max\n\
+             1 2 0.1 0n 0n 0n\n\
+             [Model] PA_DRV\n\
+             Model_type Output\n\
+             C_comp 1.0p 1.0p 1.0p\n\
+             [Voltage Range] 1.0 1.0 1.0\n\
+             [Pulldown]\n\
+             -1.0 -0.040 -0.040 -0.040\n\
+              0.0  0.000  0.000  0.000\n\
+              1.0  0.040  0.040  0.040\n\
+              2.0  0.080  0.080  0.080\n\
+             [Pullup]\n\
+             -1.0  0.040  0.040  0.040\n\
+              0.0  0.000  0.000  0.000\n\
+              1.0 -0.040 -0.040 -0.040\n\
+              2.0 -0.080 -0.080 -0.080\n\
+             [ISSO PU]\n\
+             -0.5  0.060  0.060  0.060\n\
+              0.0  0.040  0.040  0.040\n\
+              0.3  0.025  0.025  0.025\n\
+              0.6  0.010  0.010  0.010\n\
+             [ISSO PD]\n\
+             -0.5  0.060  0.060  0.060\n\
+              0.0  0.040  0.040  0.040\n\
+              0.3  0.025  0.025  0.025\n\
+              0.6  0.010  0.010  0.010\n\
+             [Rising Waveform]\n\
+             R_fixture = 50\n\
+             V_fixture = 0.0\n\
+             0.0n  0.0  0.0  0.0\n\
+             0.1n  0.33 0.33 0.33\n\
+             0.2n  0.66 0.66 0.66\n\
+             [Composite Current]\n\
+             0.0n  0.000 0.000 0.000\n\
+             0.08n 0.035 0.035 0.035\n\
+             0.2n  0.014 0.014 0.014\n\
+             [Falling Waveform]\n\
+             R_fixture = 50\n\
+             V_fixture = 1.0\n\
+             0.0n  1.0  1.0  1.0\n\
+             0.1n  0.67 0.67 0.67\n\
+             0.2n  0.34 0.34 0.34\n\
+             [Composite Current]\n\
+             0.0n  0.000 0.000 0.000\n\
+             0.08n 0.020 0.020 0.020\n\
+             0.2n  0.000 0.000 0.000\n\
+             [End]\n",
+        )
+        .unwrap();
+
+        let pa_deck = tmp_dir.join("pa_ssn.sp");
+        fs::write(
+            &pa_deck,
+            format!(
+                "* Power-Aware IBIS 5.0+ SSN droop test\n\
+                 Vdd_src vdd_pkg 0 DC 1.0\n\
+                 Rpdn vdd_pkg vdd_mid 0.5\n\
+                 Lpdn vdd_mid vdd_die 1.5n\n\
+                 Cdecap vdd_die 0 20p\n\
+                 Vin in 0 PWL(0 0 200p 0 220p 1.0 1.5n 1.0)\n\
+                 B1 vdd_die 0 pad in file='{}' model='PA_DRV' typ=typ power=off\n\
+                 Rload pad 0 50\n\
+                 .tran 5p 1.2n\n\
+                 .measure tran vdd_min MIN v(vdd_die)\n\
+                 .measure tran vpad_hi FIND v(pad) AT=1.1n\n\
+                 .end\n",
+                ibs_path.display()
+            ),
+        )
+        .unwrap();
+        let res_pa = run_netlist(
+            &pa_deck,
+            &RunConfig {
+                out_dir: Some(out_dir.join("pa")),
+                threads: 1,
+                ..RunConfig::default()
+            },
+        )
+        .expect("power-aware IBIS 5.0+ run should succeed");
+        let vdd_min = res_pa.measurements[0]
+            .iter()
+            .find(|r| r.name == "vdd_min")
+            .and_then(|r| r.value)
+            .expect("vdd_min");
+        let vpad_hi = res_pa.measurements[0]
+            .iter()
+            .find(|r| r.name == "vpad_hi")
+            .and_then(|r| r.value)
+            .expect("vpad_hi");
+        assert!(
+            vdd_min < 0.96 && vdd_min > 0.60,
+            "expected realistic PDN SSN droop below 0.96 V, got vdd_min={vdd_min}"
+        );
+        assert!(
+            vpad_hi > 0.55 && vpad_hi < 0.75,
+            "expected settled pad voltage ~ 0.66 V, got vpad_hi={vpad_hi}"
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);

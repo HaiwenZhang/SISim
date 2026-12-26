@@ -6,8 +6,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sisim::{
-    BackendKind, NativeSolver, OutputFormat, RunConfig, check_ami_model, check_netlist,
-    convert_touchstone_to_spice_with_threads, resolve_num_threads, run_netlist,
+    BackendKind, NativeSolver, OutputFormat, RunConfig, assess_touchstone_quality, check_ami_model,
+    check_netlist, convert_touchstone_to_spice_with_threads, resolve_num_threads, run_netlist,
 };
 use sisim_wave::{compare_waveforms, read_raw_file};
 
@@ -110,6 +110,14 @@ enum Command {
         /// Samples per UI (default 200).
         #[arg(long, default_value_t = 200)]
         samples_per_ui: usize,
+    },
+    /// Assess IEEE 370-2020 passivity, reciprocity, and causality quality metrics on a Touchstone file.
+    SparamQuality {
+        /// Input Touchstone (.s1p/.s2p/.sNp) file.
+        input: PathBuf,
+        /// Optional reference impedance override (Ohms).
+        #[arg(long)]
+        z0: Option<f64>,
     },
     /// Convert a Touchstone (.sNp) file into a passive broadband SPICE .SUBCKT macromodel.
     SparamToSpice {
@@ -265,6 +273,20 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("amicheck error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Command::SparamQuality { input, z0 }) => match assess_touchstone_quality(&input, z0) {
+            Ok(rep) => {
+                println!("{}", rep.format_summary());
+                if rep.passivity_pass && rep.causality_pass {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(e) => {
+                eprintln!("sparam-quality error: {e}");
                 ExitCode::FAILURE
             }
         },

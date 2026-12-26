@@ -1634,6 +1634,42 @@ fn elaborate_sparam(
         return;
     };
 
+    // Optional fixture de-embedding (`DEEMBED_FILE`, `DEEMBED_LEFT`, `DEEMBED_RIGHT`, or `STAMP=DEEMBED`)
+    let fix_left_file = find_kv(&merged, "deembed_left").or_else(|| {
+        let is_deembed = find_kv(&merged, "stamp")
+            .map(|s| s.eq_ignore_ascii_case("deembed"))
+            .unwrap_or(false);
+        if is_deembed || find_kv(&merged, "deembed_file").is_some() {
+            find_kv(&merged, "deembed_file")
+        } else {
+            None
+        }
+    });
+    let fix_right_file = find_kv(&merged, "deembed_right");
+    let network = if fix_left_file.is_some() || fix_right_file.is_some() {
+        let left_net = fix_left_file.and_then(|f| {
+            ctx.ext_cache
+                .load_touchstone(f, origin, ctx.sources, ctx.search, ctx.diags)
+        });
+        let right_net = fix_right_file.and_then(|f| {
+            ctx.ext_cache
+                .load_touchstone(f, origin, ctx.sources, ctx.search, ctx.diags)
+        });
+        match sisim_touchstone::deembed_2n(&network, left_net.as_deref(), right_net.as_deref()) {
+            Ok(deembedded) => Arc::new(deembedded),
+            Err(msg) => {
+                ctx.diags.push(Diagnostic::error(
+                    E_TOUCHSTONE_PORTS,
+                    format!("S element '{dev_name}' fixture de-embedding failed: {msg}"),
+                    origin.clone(),
+                ));
+                return;
+            }
+        }
+    } else {
+        network
+    };
+
     let n_ports = network.num_ports;
     let ports: Vec<(NodeId, NodeId)> = if nodes.len() == n_ports + 1 {
         // Common reference node at the end
@@ -1673,12 +1709,25 @@ fn elaborate_sparam(
         .or_else(|| find_kv(&merged, "zo"))
         .and_then(|s| scope.eval_str(s, origin, ctx.diags));
 
+    let delay_mode = match find_kv(&merged, "delayhandle")
+        .map(|s| {
+            s.trim_matches(|c| c == '\'' || c == '"')
+                .to_ascii_lowercase()
+        })
+        .as_deref()
+    {
+        Some("on" | "1" | "true") => sisim_ir::SParamDelayMode::On,
+        Some("off" | "0" | "false") => sisim_ir::SParamDelayMode::Off,
+        _ => sisim_ir::SParamDelayMode::Auto,
+    };
+
     ctx.devices.push(Device {
         name: dev_name.to_string(),
         kind: DeviceKind::SParam(SParamDev {
             ports,
             network,
             z0_override,
+            delay_mode,
         }),
         origin: origin.clone(),
     });
@@ -1980,6 +2029,14 @@ fn elaborate_ibis(
         None
     };
 
+    let parse_opt_time = |key: &str| -> Option<f64> {
+        find_kv(params, key).and_then(|raw| sisim_expr::parse_number(raw.trim()).ok())
+    };
+    let rm_dly_rwf = parse_opt_time("rm_dly_rwf").or_else(|| parse_opt_time("rm_dly"));
+    let rm_dly_fwf = parse_opt_time("rm_dly_fwf").or_else(|| parse_opt_time("rm_dly"));
+    let rm_tail_rwf = parse_opt_time("rm_tail_rwf").or_else(|| parse_opt_time("rm_tail"));
+    let rm_tail_fwf = parse_opt_time("rm_tail_fwf").or_else(|| parse_opt_time("rm_tail"));
+
     ctx.devices.push(Device {
         name: dev_name.to_string(),
         kind: DeviceKind::IbisBuffer(IbisBufferDev {
@@ -1989,6 +2046,10 @@ fn elaborate_ibis(
             corner,
             power_on,
             package_rlc,
+            rm_dly_rwf,
+            rm_dly_fwf,
+            rm_tail_rwf,
+            rm_tail_fwf,
         }),
         origin: origin.clone(),
     });
@@ -2082,12 +2143,49 @@ fn elaborate_wline(
         mat
     };
 
-    let r0 = parse_sym_mat("r0", 0.0);
-    let l0 = parse_sym_mat("l0", 300e-9);
-    let g0 = parse_sym_mat("g0", 0.0);
-    let c0 = parse_sym_mat("c0", 120e-12);
+    let mut r0 = parse_sym_mat("r0", 0.0);
+    let mut l0 = parse_sym_mat("l0", 300e-9);
+    let mut g0 = parse_sym_mat("g0", 0.0);
+    let mut c0 = parse_sym_mat("c0", 120e-12);
     let rs = find_kv(&merged, "rs").map(|_| parse_sym_mat("rs", 0.0));
     let gd = find_kv(&merged, "gd").map(|_| parse_sym_mat("gd", 0.0));
+    let fgd = find_kv(&merged, "fgd").and_then(|s| scope.eval_str(s, origin, ctx.diags));
+
+    // Optional frequency-tabulated RLGC (`MODELTYPE=TABLE`, `TABLE=(...)`, or `RLGCFILE=<path>`)
+    let mut table: Option<Vec<sisim_ir::RlgcTablePoint>> = None;
+    let modeltype = find_kv(&merged, "modeltype").map(|s| {
+        s.trim_matches(|c| c == '\'' || c == '"')
+            .to_ascii_lowercase()
+    });
+    if let Some(raw_tbl) = find_kv(&merged, "table") {
+        let parsed = parse_inline_rlgc_table(raw_tbl, n_lines);
+        if !parsed.is_empty() {
+            r0 = parsed[0].r.clone();
+            l0 = parsed[0].l.clone();
+            g0 = parsed[0].g.clone();
+            c0 = parsed[0].c.clone();
+            table = Some(parsed);
+        }
+    } else if let Some(rlgc_file) = find_kv(&merged, "rlgcfile")
+        .or_else(|| find_kv(&merged, "tablemodel"))
+        .filter(|_| modeltype.as_deref() != Some("fieldsolver"))
+    {
+        let clean = rlgc_file.trim().trim_matches(|c| c == '\'' || c == '"');
+        let cur_path = ctx.sources.get(origin.span.file).map(|f| f.path.as_path());
+        let resolved = ctx.search.resolve(cur_path, clean);
+        if let Some(path) = resolved
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            let parsed = parse_rlgc_table_file(&text, n_lines);
+            if !parsed.is_empty() {
+                r0 = parsed[0].r.clone();
+                l0 = parsed[0].l.clone();
+                g0 = parsed[0].g.clone();
+                c0 = parsed[0].c.clone();
+                table = Some(parsed);
+            }
+        }
+    }
 
     let left_nodes = nodes[..n_lines]
         .iter()
@@ -2115,7 +2213,100 @@ fn elaborate_wline(
             c0,
             rs,
             gd,
+            table,
+            fgd,
         }),
         origin: origin.clone(),
     });
+}
+
+fn expand_sym_slice(nums: &[f64], n: usize) -> Vec<f64> {
+    let mut mat = vec![0.0_f64; n * n];
+    if nums.len() == n * (n + 1) / 2 {
+        let mut k = 0;
+        for r in 0..n {
+            for c in 0..=r {
+                mat[r * n + c] = nums[k];
+                mat[c * n + r] = nums[k];
+                k += 1;
+            }
+        }
+    } else if nums.len() == n * n {
+        mat.copy_from_slice(nums);
+    } else if nums.len() == 1 {
+        for i in 0..n {
+            mat[i * n + i] = nums[0];
+        }
+    }
+    mat
+}
+
+/// Parse inline `TABLE=(f1 r... l... g... c..., f2 ...)` into sorted `RlgcTablePoint` entries.
+fn parse_inline_rlgc_table(raw: &str, n_lines: usize) -> Vec<sisim_ir::RlgcTablePoint> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']');
+    let nums: Vec<f64> = cleaned
+        .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| sisim_expr::parse_number(s).ok())
+        .collect();
+    let tri = n_lines * (n_lines + 1) / 2;
+    let stride = 1 + 4 * tri;
+    if stride == 0 || nums.len() < stride {
+        return Vec::new();
+    }
+    let mut pts = Vec::new();
+    let mut off = 0;
+    while off + stride <= nums.len() {
+        let freq_hz = nums[off];
+        let r = expand_sym_slice(&nums[off + 1..off + 1 + tri], n_lines);
+        let l = expand_sym_slice(&nums[off + 1 + tri..off + 1 + 2 * tri], n_lines);
+        let g = expand_sym_slice(&nums[off + 1 + 2 * tri..off + 1 + 3 * tri], n_lines);
+        let c = expand_sym_slice(&nums[off + 1 + 3 * tri..off + 1 + 4 * tri], n_lines);
+        pts.push(sisim_ir::RlgcTablePoint {
+            freq_hz,
+            r,
+            l,
+            g,
+            c,
+        });
+        off += stride;
+    }
+    pts.sort_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz));
+    pts
+}
+
+/// Parse a simple multi-line frequency-tabulated RLGC file (`freq r_tri l_tri g_tri c_tri` per line).
+fn parse_rlgc_table_file(text: &str, n_lines: usize) -> Vec<sisim_ir::RlgcTablePoint> {
+    let tri = n_lines * (n_lines + 1) / 2;
+    let stride = 1 + 4 * tri;
+    let mut pts = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('*') || l.starts_with('#') || l.starts_with('!') {
+            continue;
+        }
+        let nums: Vec<f64> = l
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| sisim_expr::parse_number(s).ok())
+            .collect();
+        if nums.len() >= stride {
+            let freq_hz = nums[0];
+            let r = expand_sym_slice(&nums[1..1 + tri], n_lines);
+            let l_m = expand_sym_slice(&nums[1 + tri..1 + 2 * tri], n_lines);
+            let g = expand_sym_slice(&nums[1 + 2 * tri..1 + 3 * tri], n_lines);
+            let c = expand_sym_slice(&nums[1 + 3 * tri..1 + 4 * tri], n_lines);
+            pts.push(sisim_ir::RlgcTablePoint {
+                freq_hz,
+                r,
+                l: l_m,
+                g,
+                c,
+            });
+        }
+    }
+    pts.sort_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz));
+    pts
 }

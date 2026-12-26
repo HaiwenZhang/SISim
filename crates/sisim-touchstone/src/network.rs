@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The SISim Authors
 
-use std::ops::{Add, Div, Mul, Sub};
+use std::ops::{Add, Div, Mul, Neg, Sub};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct C64 {
@@ -47,6 +47,21 @@ impl C64 {
 
     pub fn norm_sqr(self) -> f64 {
         self.re * self.re + self.im * self.im
+    }
+
+    pub fn norm(self) -> f64 {
+        self.abs()
+    }
+
+    pub fn scale(self, s: f64) -> Self {
+        Self::new(self.re * s, self.im * s)
+    }
+}
+
+impl Neg for C64 {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self::new(-self.re, -self.im)
     }
 }
 
@@ -195,5 +210,14 @@ impl Network {
 
     pub fn set(&mut self, freq_idx: usize, row: usize, col: usize, val: C64) {
         self.matrices[freq_idx][row * self.num_ports + col] = val;
+    }
+
+    /// Convert to S-parameters using `z0_override` (if provided) or the network's own `z_ref`.
+    pub fn to_sparam(&self, z0_override: Option<f64>) -> Result<Network, String> {
+        let target_z = match z0_override {
+            Some(z0) => vec![z0; self.num_ports],
+            None => self.z_ref.clone(),
+        };
+        crate::convert::to_s_parameters(self, &target_z)
     }
 }
