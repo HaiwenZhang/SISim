@@ -45,6 +45,24 @@ fn resolve_pat_inner(
         return resolve_pat_inner(def_data, pat_defs, depth + 1, origin, diags);
     }
 
+    // Multi-token concatenated `.PAT` expression (e.g. `vic agg agg ...` or `b0101 b1010`)
+    let is_single_b_lit = (trimmed.starts_with('B') || trimmed.starts_with('b'))
+        && trimmed[1..]
+            .chars()
+            .all(|c| matches!(c, '0' | '1' | 'M' | 'm' | 'Z' | 'z' | '_' | ' ' | '\t'));
+    let parts: Vec<&str> = trimmed
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() > 1 && !is_single_b_lit {
+        let mut combined = Vec::new();
+        for part in parts {
+            let chunk = resolve_pat_inner(part, pat_defs, depth + 1, origin, diags)?;
+            combined.extend(chunk);
+        }
+        return Some(combined);
+    }
+
     // Direct binary string `B...` or `b...`
     if let Some(bits_str) = trimmed
         .strip_prefix('B')

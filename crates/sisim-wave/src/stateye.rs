@@ -41,10 +41,10 @@ impl EyeMap {
     }
 
     /// Build a 2D `EyeMap` from a time-domain bit-stream waveform sampled at `n_t_ui` points per UI.
-    /// Discards `ignore_bits` initial bits, locates the optimal sampling phase `t_opt`,
-    /// builds 2-UI conditional `0`/`1` PDFs around `t_opt`, applies horizontal Dual-Dirac `dj_ui`
-    /// and Gaussian `rj_ui` jitter convolution without edge wraparound artifacts, and computes
-    /// exact conditional BER contours (`BER(t,v) = p0 * P(v_0 >= v) + p1 * P(v_1 <= v)`).
+    /// Discards `ignore_bits` initial bits, anchors the 1-UI window cleanly between transition
+    /// crossings (preventing adjacent-bit wraparound artifacts), applies horizontal Dual-Dirac
+    /// `dj_ui` and Gaussian `rj_ui` jitter convolution, and computes exact conditional BER contours
+    /// (`BER(t,v) = p0 * P(v_0 >= v) + p1 * P(v_1 <= v)`) floored at HSPICE's `1e-20` threshold.
     #[allow(clippy::too_many_arguments)]
     pub fn from_bitstream(
         port_num: usize,
@@ -56,6 +56,36 @@ impl EyeMap {
         align_center: bool,
         dj_ui: f64,
         rj_ui: f64,
+    ) -> Self {
+        Self::from_bitstream_synced(
+            port_num,
+            wave,
+            ui,
+            n_t_ui,
+            n_v,
+            ignore_bits,
+            align_center,
+            dj_ui,
+            rj_ui,
+            None,
+        )
+    }
+
+    /// Build a 2D `EyeMap` from a time-domain bit-stream waveform, optionally synchronized to
+    /// external clock or Rx CDR trigger instants `clock_triggers_samples` (monotonically increasing
+    /// sample positions in the full `wave` array, spaced ~`n_t_ui` apart).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_bitstream_synced(
+        port_num: usize,
+        wave: &[f64],
+        ui: f64,
+        n_t_ui: usize,
+        n_v: usize,
+        ignore_bits: usize,
+        align_center: bool,
+        dj_ui: f64,
+        rj_ui: f64,
+        clock_triggers_samples: Option<&[f64]>,
     ) -> Self {
         let start_samp = (ignore_bits * n_t_ui).min(wave.len());
         let active = &wave[start_samp..];
@@ -79,16 +109,56 @@ impl EyeMap {
         let v_max = v_hi + margin;
         let inv_dv = ((n_v - 1) as f64) / (v_max - v_min).max(1e-12);
 
-        // Locate optimal sampling phase `t_opt` (circular midpoint of the peak-opening plateau)
-        // and decision threshold `v_thresh`.
-        let mut t_opt = n_t_ui / 2;
+        // Helper for fractional-sample linear interpolation on `wave`
+        let sample_wave = |pos: f64| -> f64 {
+            let max_i = wave.len().saturating_sub(1);
+            if pos <= 0.0 {
+                return wave.first().copied().unwrap_or(0.0);
+            }
+            let i0 = (pos.floor() as usize).min(max_i);
+            let i1 = (i0 + 1).min(max_i);
+            let frac = (pos - (i0 as f64)).clamp(0.0, 1.0);
+            wave[i0] + (wave[i1] - wave[i0]) * frac
+        };
+
+        // Build per-bit base start positions (in full `wave` sample units)
+        let bit_bases: Vec<f64> = if let Some(trigs) = clock_triggers_samples {
+            let min_pos = (start_samp + n_t_ui) as f64;
+            let max_pos = wave.len().saturating_sub(2 * n_t_ui) as f64;
+            trigs
+                .iter()
+                .copied()
+                .filter(|&p| p >= min_pos && p <= max_pos)
+                .collect()
+        } else if n_bits >= 3 {
+            (1..(n_bits - 1))
+                .map(|b| (start_samp + b * n_t_ui) as f64)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Locate:
+        //  - `t_center`: circular midpoint of the horizontal eye opening (diametrically opposite
+        //    transition crossings so `[t_center - 0.5*UI, t_center + 0.5*UI)` never wraps past a
+        //    crossing into an adjacent bit).
+        //  - `t_sample`: peak vertical opening phase inside the open eye (for clean 0/1 decision).
+        let mut t_center = n_t_ui / 2;
+        let mut t_sample = n_t_ui / 2;
         let mut v_thresh = v_mid;
-        if n_bits >= 3 {
+        let use_interp = clock_triggers_samples.is_some();
+
+        if !bit_bases.is_empty() {
             let mut gaps = vec![f64::NEG_INFINITY; n_t_ui];
             let mut seps = vec![f64::NEG_INFINITY; n_t_ui];
             let mut threshs = vec![v_mid; n_t_ui];
             let mut best_gap = f64::NEG_INFINITY;
             let mut best_sep = f64::NEG_INFINITY;
+            let mut best_gap_ti = n_t_ui / 2;
+            let mut best_sep_ti = n_t_ui / 2;
+
+            // Subsample up to 4096 bits with an ODD stride so alternating 0101 clocks visit both polarities
+            let stride = (bit_bases.len() / 4096).max(1) | 1;
             for ti in 0..n_t_ui {
                 let mut hi_min = f64::INFINITY;
                 let mut lo_max = f64::NEG_INFINITY;
@@ -96,8 +166,14 @@ impl EyeMap {
                 let mut lo_sum = 0.0;
                 let mut hi_cnt = 0usize;
                 let mut lo_cnt = 0usize;
-                for b in 1..(n_bits - 1) {
-                    let v = active[b * n_t_ui + ti];
+                let tf = ti as f64;
+                let mut idx = 0usize;
+                while idx < bit_bases.len() {
+                    let v = if use_interp {
+                        sample_wave(bit_bases[idx] + tf)
+                    } else {
+                        wave[bit_bases[idx] as usize + ti]
+                    };
                     if v >= v_mid {
                         hi_min = hi_min.min(v);
                         hi_sum += v;
@@ -107,6 +183,7 @@ impl EyeMap {
                         lo_sum += v;
                         lo_cnt += 1;
                     }
+                    idx += stride;
                 }
                 if hi_cnt > 0 && lo_cnt > 0 {
                     let gap = hi_min - lo_max;
@@ -120,23 +197,23 @@ impl EyeMap {
                     };
                     if gap > best_gap {
                         best_gap = gap;
+                        best_gap_ti = ti;
                     }
                     if sep > best_sep {
                         best_sep = sep;
+                        best_sep_ti = ti;
                     }
                 }
             }
-            // Pick circular midpoint of the longest plateau within 5% of peak gap (or peak sep if closed)
-            let use_gap = best_gap > 0.0;
-            let best_metric = if use_gap { best_gap } else { best_sep };
-            let metric_tol = if use_gap {
-                0.05 * best_gap.max(1e-9)
-            } else {
-                0.05 * best_sep.abs().max(1e-9)
-            };
-            let is_peak = |ti: usize| -> bool {
-                let m = if use_gap { gaps[ti] } else { seps[ti] };
-                m.is_finite() && m >= best_metric - metric_tol
+
+            // Anchor `t_center` at the circular midpoint of the ENTIRE open horizontal eye
+            // (`gap > 0`), or the midpoint of the top-half separation run if the eye is closed.
+            let is_open = |ti: usize| -> bool {
+                if best_gap > 0.0 {
+                    gaps[ti] > 0.0
+                } else {
+                    seps[ti].is_finite() && seps[ti] >= 0.5 * best_sep
+                }
             };
             let mut best_run_start = 0usize;
             let mut best_run_len = 0usize;
@@ -144,7 +221,7 @@ impl EyeMap {
             let mut cur_len = 0usize;
             for step in 0..(2 * n_t_ui) {
                 let ti = step % n_t_ui;
-                if is_peak(ti) {
+                if is_open(ti) {
                     if cur_len == 0 {
                         cur_start = step;
                     }
@@ -158,35 +235,64 @@ impl EyeMap {
                 }
             }
             if best_run_len > 0 {
-                t_opt = (best_run_start + best_run_len / 2) % n_t_ui;
-                v_thresh = threshs[t_opt];
+                t_center = (best_run_start + best_run_len / 2) % n_t_ui;
+                t_sample = if best_gap > 0.0 {
+                    best_gap_ti
+                } else {
+                    best_sep_ti
+                };
+                v_thresh = threshs[t_sample];
             }
         }
 
-        // Accumulate 2-UI conditional histograms centered at `t_opt` (index `n_t_ui` == `t_opt`)
+        // Signed offset of `t_sample` relative to `t_center` within `[-n_t_ui/2, +n_t_ui/2)`
+        let mut sample_rel = (t_sample as isize) - (t_center as isize);
+        let half_ui_i = (n_t_ui / 2) as isize;
+        let n_ui_i = n_t_ui as isize;
+        while sample_rel >= half_ui_i {
+            sample_rel -= n_ui_i;
+        }
+        while sample_rel < -half_ui_i {
+            sample_rel += n_ui_i;
+        }
+
+        // Accumulate 2-UI conditional histograms centered at `t_center` (index `n_t_ui` == `t_center`)
         let n_2ui = 2 * n_t_ui;
         let mut pdf0_2ui = vec![0.0_f64; n_2ui * n_v];
         let mut pdf1_2ui = vec![0.0_f64; n_2ui * n_v];
         let mut n_zeros = 0usize;
         let mut n_ones = 0usize;
 
-        if n_bits >= 3 {
-            for b in 1..(n_bits - 1) {
-                let center_idx = b * n_t_ui + t_opt;
-                if center_idx < n_t_ui || center_idx + n_t_ui > active.len() {
-                    continue;
-                }
-                let is_one = active[center_idx] >= v_thresh;
-                let dst = if is_one {
-                    n_ones += 1;
-                    &mut pdf1_2ui
-                } else {
-                    n_zeros += 1;
-                    &mut pdf0_2ui
-                };
-                let win_start = center_idx - n_t_ui;
+        for &base in &bit_bases {
+            let center_pos = base + (t_center as f64);
+            if center_pos < (n_t_ui as f64) || center_pos + (n_t_ui as f64) >= (wave.len() as f64) {
+                continue;
+            }
+            let sample_pos = center_pos + (sample_rel as f64);
+            let v_dec = if use_interp {
+                sample_wave(sample_pos)
+            } else {
+                wave[sample_pos.round() as usize]
+            };
+            let is_one = v_dec >= v_thresh;
+            let dst = if is_one {
+                n_ones += 1;
+                &mut pdf1_2ui
+            } else {
+                n_zeros += 1;
+                &mut pdf0_2ui
+            };
+            if use_interp {
+                let win_start = center_pos - (n_t_ui as f64);
                 for k in 0..n_2ui {
-                    let v = active[win_start + k];
+                    let v = sample_wave(win_start + (k as f64));
+                    let vi = ((v - v_min) * inv_dv).round().clamp(0.0, (n_v - 1) as f64) as usize;
+                    dst[k * n_v + vi] += 1.0;
+                }
+            } else {
+                let win_start = (center_pos as usize) - n_t_ui;
+                for k in 0..n_2ui {
+                    let v = wave[win_start + k];
                     let vi = ((v - v_min) * inv_dv).round().clamp(0.0, (n_v - 1) as f64) as usize;
                     dst[k * n_v + vi] += 1.0;
                 }
@@ -545,7 +651,8 @@ impl EyeMap {
             for vi in (0..n_v).rev() {
                 acc0 += pdf0_1ui[off + vi];
                 let ber = (p0 * acc0 + p1 * cdf1_le[vi]).clamp(0.0, 0.5);
-                berc_1ui[off + vi] = if ber < 1e-22 { 0.0 } else { ber };
+                // Match PrimeSim HSPICE open-eye BER contour floor (`1e-20`)
+                berc_1ui[off + vi] = if ber <= 1e-20 { 0.0 } else { ber };
             }
         }
 

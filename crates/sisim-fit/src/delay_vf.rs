@@ -267,7 +267,7 @@ pub fn fit_network_delayed(
         DelayHandleMode::On => 5e-12,
         DelayHandleMode::Auto => {
             if f_max > 0.0 {
-                (0.75 / f_max).max(30e-12)
+                (2.5 / f_max).max(100e-12)
             } else {
                 1e-9
             }
@@ -311,10 +311,11 @@ pub fn fit_network_delayed(
         ..s_net.clone()
     };
 
-    // Delay-extracted response is much smoother -> lower pole order often suffices
+    // Delay-extracted response is smoother on small-port long lines; keep full pole order
+    // on multiport networks (`p > 4`) where distinct port pairs carry independent resonances.
     let mut dvf_cfg = cfg.clone();
-    if dvf_cfg.order > 16 {
-        dvf_cfg.order = (dvf_cfg.order / 2).max(12);
+    if p <= 4 && dvf_cfg.order > 16 {
+        dvf_cfg.order = (dvf_cfg.order * 3 / 4).max(12);
     }
     let mut base = fit_network(&tilde_net, None, &dvf_cfg)?;
 
@@ -358,10 +359,13 @@ pub fn fit_network_delayed(
         delayed.base = base;
     }
 
-    // Under `Auto`, fall back to standard zero-delay VF if delayed fit error is poor
-    if delay_mode == DelayHandleMode::Auto && delayed_rms > 0.05 {
+    // Under `Auto`, compare against plain zero-delay VF whenever DVF needed passivity scaling
+    // or exceeded tight RMS accuracy so `Auto` never degrades multiport accuracy or DC gain.
+    if delay_mode == DelayHandleMode::Auto && (delayed_rms > 1e-3 || worst_sig > 1.002) {
         let plain = fit_network(&s_net, None, cfg)?;
-        if plain.report.rms_error < delayed_rms {
+        let dvf_scaled = cfg.enforce_passivity && worst_sig > 1.0 + 1e-4;
+        let plain_scaled = plain.report.passivity.scale_applied < 0.9999;
+        if plain.report.rms_error <= delayed_rms || (dvf_scaled && !plain_scaled) {
             return Ok(DelayedRationalModel::from_zero_delay(plain));
         }
     }

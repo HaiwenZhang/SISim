@@ -1410,7 +1410,16 @@ fn expand_element(
             );
         }
         ElementKind::Ibis { nodes, params } => {
-            elaborate_ibis(&dev_name, nodes, params, hier, port_map, &dev_origin, ctx);
+            elaborate_ibis(
+                &dev_name,
+                nodes,
+                params,
+                hier,
+                port_map,
+                scope,
+                &dev_origin,
+                ctx,
+            );
         }
         ElementKind::Behavioral { .. } => {
             ctx.diags.push(Diagnostic::error(
@@ -1803,6 +1812,7 @@ fn elaborate_ibis(
     params: &[(String, String)],
     hier: &str,
     port_map: Option<&HashMap<String, NodeId>>,
+    scope: &ParamScope,
     origin: &Origin,
     ctx: &mut ExpandCtx<'_>,
 ) {
@@ -1823,34 +1833,44 @@ fn elaborate_ibis(
         return;
     };
 
+    let file_resolved = scope.resolve_str(file_ref);
     let Some(ibis_file) =
         ctx.ext_cache
-            .load_ibis(file_ref, origin, ctx.sources, ctx.search, ctx.diags)
+            .load_ibis(&file_resolved, origin, ctx.sources, ctx.search, ctx.diags)
     else {
         return;
     };
 
-    let model_clean = model_ref.trim_matches(|c| c == '\'' || c == '"');
-    let Some(model) = ibis_file.find_model(model_clean).cloned() else {
+    let model_clean = scope.resolve_str(model_ref);
+    let Some(model) = ibis_file.find_model(&model_clean).cloned() else {
         ctx.diags.push(Diagnostic::error(
             E_IBIS_MODEL_NOT_FOUND,
-            format!("IBIS model '{model_clean}' not found in '{file_ref}'"),
+            format!("IBIS model '{model_clean}' not found in '{file_resolved}'"),
             origin.clone(),
         ));
         return;
     };
 
-    let corner = match find_kv(params, "typ")
+    let raw_typ = find_kv(params, "typ")
         .or_else(|| find_kv(params, "corner"))
-        .unwrap_or("typ")
-        .to_ascii_lowercase()
-        .as_str()
-    {
+        .unwrap_or("typ");
+    let typ_str = scope.resolve_str(raw_typ).to_ascii_lowercase();
+    let corner = match typ_str.as_str() {
         "min" | "-1" => Corner::Min,
+        "typ" | "0" => Corner::Typ,
         "max" | "1" => Corner::Max,
         "slow" | "-2" => Corner::Slow,
         "fast" | "2" => Corner::Fast,
-        _ => Corner::Typ,
+        other => match scope
+            .eval_str(other, origin, ctx.diags)
+            .map(|v| v.round() as i64)
+        {
+            Some(-1) => Corner::Min,
+            Some(1) => Corner::Max,
+            Some(-2) => Corner::Slow,
+            Some(2) => Corner::Fast,
+            _ => Corner::Typ,
+        },
     };
 
     let power_on = !matches!(

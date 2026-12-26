@@ -29,6 +29,15 @@ use crate::linalg::{LinearSolver, SolverKind};
 use crate::parallel::par_enabled;
 use crate::tran::run_tran;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XtalkMode {
+    Sync,
+    Async,
+    Ddp,
+    No,
+    Only,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedStatEye {
     pub ui: f64,
@@ -37,6 +46,7 @@ pub struct ParsedStatEye {
     pub probe_ports: Vec<usize>,
     pub edge: usize,
     pub clock_port: Option<(usize, f64)>,
+    pub clock_mode: usize,
     pub max_bits: usize,
     pub ignore_bits: usize,
     pub align_center: bool,
@@ -46,7 +56,7 @@ pub struct ParsedStatEye {
     pub dj_ui: f64,
     pub dbi: bool,
     pub stat_only: bool,
-    pub xtalk_ddp: bool,
+    pub xtalk_mode: XtalkMode,
     pub samples_per_ui: usize,
     pub v_bins: usize,
 }
@@ -150,9 +160,20 @@ pub fn parse_stateye_config(
     let stat_only = parse_f64_opt(&cfg.params, "stat_only")
         .map(|v| v != 0.0)
         .unwrap_or(false);
-    let xtalk_ddp = parse_str_opt(&cfg.params, "xtalk_type")
-        .map(|s| !s.eq_ignore_ascii_case("sdp") && !s.eq_ignore_ascii_case("none"))
-        .unwrap_or(true);
+    let xtalk_mode = match parse_str_opt(&cfg.params, "xtalk_type")
+        .unwrap_or("sync")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "ddp" => XtalkMode::Ddp,
+        "async" => XtalkMode::Async,
+        "no" | "none" | "off" => XtalkMode::No,
+        "only" => XtalkMode::Only,
+        _ => XtalkMode::Sync,
+    };
+    let clock_mode = parse_f64_opt(&cfg.params, "clock_mode")
+        .map(|v| (v.round() as usize).clamp(1, 2))
+        .unwrap_or(1);
     let samples_per_ui = parse_f64_opt(&cfg.params, "samples_per_ui")
         .map(|v| (v.round() as usize).clamp(32, 400))
         .unwrap_or(200);
@@ -180,6 +201,7 @@ pub fn parse_stateye_config(
         probe_ports,
         edge,
         clock_port,
+        clock_mode,
         max_bits,
         ignore_bits,
         align_center,
@@ -189,7 +211,7 @@ pub fn parse_stateye_config(
         dj_ui,
         dbi,
         stat_only,
-        xtalk_ddp,
+        xtalk_mode,
         samples_per_ui,
         v_bins,
     })
@@ -211,40 +233,17 @@ fn generate_port_bits(p: &PortDev, n_bits: usize, port_idx: usize) -> Vec<u8> {
     let mut bits = Vec::with_capacity(n_bits);
     match &p.waveform {
         Some(Waveform::Lfsr(l)) => {
-            // Replicate HSPICE LFSR PRBS bit stream deterministically
-            let max_tap = l.taps.iter().copied().max().unwrap_or(7).clamp(2, 31);
-            let mask = (1u64 << max_tap) - 1;
-            let mut reg = l.seed & mask;
-            if reg == 0 {
-                reg = 1;
-            }
-            for _ in 0..n_bits {
-                let out_bit = (reg & 1) as u8;
-                bits.push(out_bit);
-                let mut fb = 0u64;
-                for &tap in &l.taps {
-                    if tap >= 1 && tap <= max_tap {
-                        fb ^= (reg >> (max_tap - tap)) & 1;
-                    }
-                }
-                reg = ((reg >> 1) | (fb << (max_tap - 1))) & mask;
+            for k in 0..n_bits {
+                bits.push(l.bit_at(k as u64));
             }
         }
         Some(Waveform::Pat(pat)) => {
-            let seq: Vec<u8> = pat
-                .symbols
-                .iter()
-                .map(|s| match s {
+            for k in 0..n_bits {
+                let b = match pat.symbol_at(k as u64) {
                     sisim_ir::PatSymbol::One => 1,
                     _ => 0,
-                })
-                .collect();
-            if seq.is_empty() {
-                bits.resize(n_bits, 0);
-            } else {
-                for k in 0..n_bits {
-                    bits.push(seq[k % seq.len()]);
-                }
+                };
+                bits.push(b);
             }
         }
         _ => {
@@ -261,6 +260,40 @@ fn generate_port_bits(p: &PortDev, n_bits: usize, port_idx: usize) -> Vec<u8> {
         }
     }
     bits
+}
+
+/// Extract the nominal first-transition 50% time of an incident port stimulus (seconds),
+/// used to preserve sub-UI phase skew between data (`LFSR`) and clock (`PAT`) incident ports.
+fn port_nominal_edge_time(p: &PortDev, ui: f64) -> f64 {
+    match &p.waveform {
+        Some(Waveform::Lfsr(l)) => l.td + l.bit_period() - 0.5 * l.tr,
+        Some(Waveform::Pat(pat)) => pat.td + pat.tsample,
+        Some(Waveform::Pulse { td, tr, .. }) => *td + 0.5 * *tr,
+        _ => ui,
+    }
+}
+
+/// Extract DDR/NRZ clock trigger crossings (in fractional sample units) where `clk_wave` crosses `vth`.
+fn extract_clock_triggers(clk_wave: &[f64], vth: f64, n_spui: usize) -> Vec<f64> {
+    let min_gap = (0.45 * (n_spui as f64)).max(4.0);
+    let mut trigs = Vec::with_capacity(clk_wave.len() / n_spui.max(1) + 4);
+    for i in 1..clk_wave.len() {
+        let v0 = clk_wave[i - 1] - vth;
+        let v1 = clk_wave[i] - vth;
+        if (v0 < 0.0 && v1 >= 0.0) || (v0 >= 0.0 && v1 < 0.0) {
+            let dv = v1 - v0;
+            let frac = if dv.abs() > 1e-18 {
+                (-v0 / dv).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let pos = ((i - 1) as f64) + frac;
+            if trigs.last().is_none_or(|&prev| pos - prev >= min_gap) {
+                trigs.push(pos);
+            }
+        }
+    }
+    trigs
 }
 
 /// Generate an uncorrelated deterministic PRBS-23 bit stream for `XTALK_TYPE = DDP` aggressors
@@ -514,7 +547,8 @@ fn convolve_step_with_tx_fir(ds: &[f64], tx_step_out: &[f64], warm_offset: usize
     out
 }
 
-/// Synthesize a probe port's multi-edge analog waveform via FFT overlap-add over all incident ports.
+/// Synthesize a probe port's multi-edge analog waveform via FFT overlap-add over all incident ports,
+/// optionally injecting per-transition Dual-Dirac + Gaussian timing jitter (`TxJitter_Mode = 2`).
 #[allow(clippy::too_many_arguments)]
 fn synthesize_probe_waveform_fft(
     n_bits: usize,
@@ -523,6 +557,10 @@ fn synthesize_probe_waveform_fft(
     bit_streams: &[Vec<u8>],
     ds_rise: &[Vec<f64>],
     ds_fall: &[Vec<f64>],
+    phase_shifts_samp: &[usize],
+    tx_dj_ui: &[f64],
+    tx_rj_ui: &[f64],
+    numerical_tx_jitter: bool,
 ) -> Vec<f64> {
     let n_inc = bit_streams.len();
     let total_samp = n_bits * n_spui;
@@ -533,7 +571,6 @@ fn synthesize_probe_waveform_fft(
 
     // Separate each step response into symmetric steady DC jump `dc[i]` + decaying transient tail
     // `r_rise(t) = ds_rise(t) - dc[i]`, `r_fall(t) = ds_fall(t) + dc[i]`.
-    // Using a single symmetric `dc[i]` eliminates any random-walk DC drift over 100k+ transitions.
     let mut dc_sym = vec![0.0_f64; n_inc];
     let mut active_inc = Vec::new();
     let mut max_tail_len = 0usize;
@@ -565,17 +602,92 @@ fn synthesize_probe_waveform_fft(
     }
 
     let l_tail = max_tail_len.clamp(n_spui, l_step);
-    let mut out = vec![0.0_f64; total_samp];
+    let max_shift = phase_shifts_samp.iter().copied().max().unwrap_or(0);
 
-    // 1. Exact drift-free piecewise-constant steady-state DC level directly from bit states
-    for (k, slot) in out.chunks_exact_mut(n_spui).enumerate().take(n_bits) {
-        let mut vdc = v_init;
-        for &i in &active_inc {
-            if bit_streams[i][k] == 1 {
-                vdc += dc_sym[i];
+    // Precompute per-incident transition sample indices `(sample_pos, is_rising)` including sub-UI
+    // stimulus skew and optional `TxJitter_Mode = 2` Dual-Dirac + Gaussian edge timing jitter.
+    let mut edges_by_inc: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n_inc];
+    for &i in &active_inc {
+        let ph = phase_shifts_samp.get(i).copied().unwrap_or(0);
+        let dj = if numerical_tx_jitter {
+            tx_dj_ui.get(i).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let rj = if numerical_tx_jitter {
+            tx_rj_ui.get(i).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let has_jit = dj > 1e-9 || rj > 1e-9;
+        let max_j_samp = (0.42 * (n_spui as f64)) as isize;
+        let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15u64
+            .wrapping_mul((i as u64) + 1)
+            .wrapping_add(0xBF58_476D_1CE4_E5B9);
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let mut edges = Vec::with_capacity(n_bits / 2 + 4);
+        let mut prev_pos: isize = -1;
+        for k in 0..n_bits {
+            let prev = if k == 0 { 0 } else { bit_streams[i][k - 1] };
+            let cur = bit_streams[i][k];
+            if prev == cur {
+                continue;
+            }
+            let base_pos = (k * n_spui + ph) as isize;
+            let mut jitter_samp = 0isize;
+            if has_jit {
+                let u0 = next_u64();
+                let dd_sign = if (u0 & 1) == 0 { -1.0 } else { 1.0 };
+                let mut jit_ui = 0.5 * dj * dd_sign;
+                if rj > 1e-9 {
+                    let u1 = (((u0 >> 1) as f64) + 0.5) / ((1u64 << 63) as f64);
+                    let u2 = ((next_u64() as f64) + 0.5) / ((u64::MAX as f64) + 1.0);
+                    let g = (-2.0 * u1.max(1e-15).ln()).sqrt() * (2.0 * PI * u2).cos();
+                    jit_ui += rj * g;
+                }
+                jitter_samp = (jit_ui * (n_spui as f64)).round() as isize;
+                jitter_samp = jitter_samp.clamp(-max_j_samp, max_j_samp);
+            }
+            let mut pos = (base_pos + jitter_samp).clamp(0, (total_samp - 1) as isize);
+            if pos <= prev_pos {
+                pos = (prev_pos + 1).min((total_samp - 1) as isize);
+            }
+            prev_pos = pos;
+            edges.push((pos as usize, cur == 1));
+        }
+        edges_by_inc[i] = edges;
+    }
+
+    // 1. Exact drift-free piecewise-constant steady-state DC aligned with exact transition positions
+    let mut out = vec![v_init; total_samp];
+    for &i in &active_inc {
+        let d = dc_sym[i];
+        if d.abs() < 1e-15 {
+            continue;
+        }
+        let edges = &edges_by_inc[i];
+        let mut high = false;
+        let mut cur_s = 0usize;
+        for &(pos, is_rise) in edges {
+            if high && pos > cur_s {
+                for slot in &mut out[cur_s..pos] {
+                    *slot += d;
+                }
+            }
+            high = is_rise;
+            cur_s = pos;
+        }
+        if high && cur_s < total_samp {
+            for slot in &mut out[cur_s..total_samp] {
+                *slot += d;
             }
         }
-        slot.fill(vdc);
     }
 
     if active_inc.is_empty() {
@@ -585,7 +697,7 @@ fn synthesize_probe_waveform_fft(
     // 2. FFT overlap-add for decaying transient tails `r_rise(t) = ds_rise(t) - dc`, `r_fall(t) = ds_fall(t) + dc`
     let block_bits = 1024usize.min(n_bits);
     let block_samp = block_bits * n_spui;
-    let n_fft = (block_samp + l_tail).next_power_of_two();
+    let n_fft = (block_samp + l_tail + max_shift + n_spui).next_power_of_two();
 
     let mut r_rise_fft: Vec<Vec<Complex64>> = Vec::with_capacity(active_inc.len());
     let mut r_fall_fft: Vec<Vec<Complex64>> = Vec::with_capacity(active_inc.len());
@@ -606,10 +718,11 @@ fn synthesize_probe_waveform_fft(
     let mut u_r = vec![Complex64::ZERO; n_fft];
     let mut u_f = vec![Complex64::ZERO; n_fft];
     let mut acc = vec![Complex64::ZERO; n_fft];
+    let mut edge_cursors = vec![0usize; active_inc.len()];
 
-    let mut b_start = 0usize;
-    while b_start < n_bits {
-        let b_end = (b_start + block_bits).min(n_bits);
+    let mut s_start = 0usize;
+    while s_start < total_samp {
+        let s_end = (s_start + block_samp).min(total_samp);
         acc.fill(Complex64::ZERO);
 
         for (ai, &i) in active_inc.iter().enumerate() {
@@ -617,18 +730,23 @@ fn synthesize_probe_waveform_fft(
             u_f.fill(Complex64::ZERO);
             let mut has_r = false;
             let mut has_f = false;
-            for k in b_start..b_end {
-                let prev = if k == 0 { 0 } else { bit_streams[i][k - 1] };
-                let cur = bit_streams[i][k];
-                let local_samp = (k - b_start) * n_spui;
-                if prev == 0 && cur == 1 {
-                    u_r[local_samp] = Complex64::ONE;
-                    has_r = true;
-                } else if prev == 1 && cur == 0 {
-                    u_f[local_samp] = Complex64::ONE;
-                    has_f = true;
+            let edges = &edges_by_inc[i];
+            let mut c = edge_cursors[ai];
+            while c < edges.len() && edges[c].0 < s_end {
+                let (pos, is_rise) = edges[c];
+                if pos >= s_start {
+                    let local_samp = pos - s_start;
+                    if is_rise {
+                        u_r[local_samp] += Complex64::ONE;
+                        has_r = true;
+                    } else {
+                        u_f[local_samp] += Complex64::ONE;
+                        has_f = true;
+                    }
                 }
+                c += 1;
             }
+            edge_cursors[ai] = c;
             if has_r {
                 fft_radix2(&mut u_r, false);
                 let rr = &r_rise_fft[ai];
@@ -646,12 +764,11 @@ fn synthesize_probe_waveform_fft(
         }
 
         fft_radix2(&mut acc, true);
-        let global_start = b_start * n_spui;
-        let write_len = ((b_end - b_start) * n_spui + l_tail).min(total_samp - global_start);
+        let write_len = ((s_end - s_start) + l_tail).min(total_samp - s_start);
         for m in 0..write_len {
-            out[global_start + m] += acc[m].re;
+            out[s_start + m] += acc[m].re;
         }
-        b_start = b_end;
+        s_start = s_end;
     }
 
     out
@@ -1105,6 +1222,84 @@ pub fn run_stateye(
         Vec::new()
     };
 
+    // Precompute per-incident sub-UI phase shift (samples) preserving relative `td` skew
+    let edge_times: Vec<f64> = cfg
+        .incident_ports
+        .iter()
+        .map(|&pnum| port_nominal_edge_time(port_map[&pnum], cfg.ui))
+        .collect();
+    let min_edge_t = edge_times.iter().copied().fold(f64::INFINITY, f64::min);
+    let phase_shifts_samp: Vec<usize> = edge_times
+        .iter()
+        .map(|&t| {
+            let mut dt = (t - min_edge_t) % cfg.ui;
+            if dt < 0.0 {
+                dt += cfg.ui;
+            }
+            ((dt / dt_samp).round() as usize) % n_spui
+        })
+        .collect();
+
+    let numerical_tx_jitter = cfg.clock_mode == 2;
+
+    // 5b. Under `CLOCK_MODE = 2` with `CLOCK_PORT = (clk_port, vth)`, pre-synthesize the external
+    //     clock waveform to extract cycle-by-cycle trigger crossings for data ports.
+    let clk_port_idx = cfg
+        .clock_port
+        .and_then(|(cp, _)| cfg.probe_ports.iter().position(|&p| p == cp));
+    let ext_clock_triggers: Option<Vec<f64>> = if use_bitstream
+        && cfg.clock_mode == 2
+        && let Some(cj) = clk_port_idx
+    {
+        let vth = cfg.clock_port.unwrap().1;
+        let clk_streams: Vec<Vec<u8>> = match cfg.xtalk_mode {
+            XtalkMode::Ddp => bit_streams.clone(),
+            XtalkMode::No => (0..n_inc)
+                .map(|i| {
+                    if i == primary_inc_for_prb[cj] {
+                        bit_streams[i].clone()
+                    } else {
+                        vec![0u8; cfg.max_bits]
+                    }
+                })
+                .collect(),
+            _ => (0..n_inc)
+                .map(|i| {
+                    if i == primary_inc_for_prb[cj]
+                        || matches!(
+                            port_map[&cfg.incident_ports[i]].waveform,
+                            Some(Waveform::Pat(_))
+                        )
+                    {
+                        bit_streams[i].clone()
+                    } else {
+                        generate_ddp_aggressor_bits(cfg.max_bits, cj, i)
+                    }
+                })
+                .collect(),
+        };
+        let clk_wave = synthesize_probe_waveform_fft(
+            cfg.max_bits,
+            n_spui,
+            v_low_prb[cj],
+            &clk_streams,
+            &ds_rise[cj],
+            &ds_fall[cj],
+            &phase_shifts_samp,
+            &tx_dj_by_inc,
+            &tx_rj_by_inc,
+            numerical_tx_jitter,
+        );
+        let trigs = extract_clock_triggers(&clk_wave, vth, n_spui);
+        if trigs.len() >= 100 {
+            Some(trigs)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // 6. Compute EyeMap for each probe port in parallel across probe ports!
     let build_probe_eye = |j: usize| -> Result<EyeMap, Box<Diagnostic>> {
         let prb_num = cfg.probe_ports[j];
@@ -1143,10 +1338,32 @@ pub fn run_stateye(
             ));
         }
 
-        // Build per-probe bit-streams: under `XTALK_TYPE = DDP`, decorrelate non-clock aggressors
-        // from the victim so identical netlist LFSR seeds explore full odd/even switching combinations.
-        let probe_streams: Vec<Vec<u8>> = if cfg.xtalk_ddp {
-            (0..n_inc)
+        // Build per-probe bit-streams:
+        //  - `XTALK_TYPE = DDP`: exact netlist input bit patterns for both aggressors and victim
+        //  - `XTALK_TYPE = NO`: mute aggressor ports
+        //  - `XTALK_TYPE = ONLY`: mute primary victim port
+        //  - `XTALK_TYPE = SYNC/ASYNC`: decorrelate aggressors
+        let probe_streams: Vec<Vec<u8>> = match cfg.xtalk_mode {
+            XtalkMode::Ddp => bit_streams.clone(),
+            XtalkMode::No => (0..n_inc)
+                .map(|i| {
+                    if i == main_i {
+                        bit_streams[i].clone()
+                    } else {
+                        vec![0u8; cfg.max_bits]
+                    }
+                })
+                .collect(),
+            XtalkMode::Only => (0..n_inc)
+                .map(|i| {
+                    if i == main_i {
+                        vec![0u8; cfg.max_bits]
+                    } else {
+                        bit_streams[i].clone()
+                    }
+                })
+                .collect(),
+            XtalkMode::Sync | XtalkMode::Async => (0..n_inc)
                 .map(|i| {
                     if i == main_i
                         || matches!(
@@ -1159,12 +1376,14 @@ pub fn run_stateye(
                         generate_ddp_aggressor_bits(cfg.max_bits, j, i)
                     }
                 })
-                .collect()
-        } else {
-            bit_streams.clone()
+                .collect(),
         };
 
-        // Fast FFT overlap-add multi-edge bit-stream waveform synthesis
+        // Under `Clock_Mode = 2`, inject Dual-Dirac `Tx_Dj` numerically on bit transitions
+        // (capturing exact pulse-narrowing J2A ISI), and apply analytical Gaussian `Tx_Rj`
+        // tail extrapolation in `EyeMap::finalize_2ui` down to `BER = 1e-20` (avoiding finite
+        // 100k-bit Gaussian truncation AND avoiding double-counting RJ).
+        let zero_rj = vec![0.0_f64; n_inc];
         let mut wave = synthesize_probe_waveform_fft(
             cfg.max_bits,
             n_spui,
@@ -1172,11 +1391,16 @@ pub fn run_stateye(
             &probe_streams,
             &ds_rise[j],
             &ds_fall[j],
+            &phase_shifts_samp,
+            &tx_dj_by_inc,
+            &zero_rj,
+            numerical_tx_jitter,
         );
 
         let mut eff_ignore = cfg.ignore_bits.max(tx_ignore_max);
         let mut rx_dj = 0.0_f64;
         let mut rx_rj = 0.0_f64;
+        let mut rx_cdr_triggers: Vec<f64> = Vec::new();
 
         // Apply Rx IBIS-AMI if attached to probe port j
         if let Some((so_path, ami)) = &rx_amis[j] {
@@ -1243,6 +1467,18 @@ pub fn run_stateye(
                     if gw.wave.len() == end - pos {
                         wave[pos..end].copy_from_slice(&gw.wave);
                     }
+                    // Collect valid Rx CDR clock ticks (`clock_times >= 0`, relative to chunk start)
+                    for &ct in &gw.clock_times {
+                        if ct.is_finite() && ct >= 0.0 {
+                            let tick_samp = (pos as f64) + ct / dt_samp;
+                            if rx_cdr_triggers
+                                .last()
+                                .is_none_or(|&prev| tick_samp - prev >= 0.4 * (n_spui as f64))
+                            {
+                                rx_cdr_triggers.push(tick_samp);
+                            }
+                        }
+                    }
                     pos = end;
                 }
                 if cfg.vd_adj && prb_port.ami_remove_dc_offset {
@@ -1261,9 +1497,28 @@ pub fn run_stateye(
             eff_ignore = cfg.max_bits / 2;
         }
 
-        let tot_dj = dj_ui + rx_dj;
-        let tot_rj = (rj_ui * rj_ui + rx_rj * rx_rj).sqrt();
-        Ok(EyeMap::from_bitstream(
+        // Remaining horizontal DJ (do not double-count `tx_dj_by_inc[main_i]` when already
+        // injected numerically on transitions under `Clock_Mode = 2`)
+        let post_dj = if numerical_tx_jitter {
+            cfg.dj_ui + rx_dj
+        } else {
+            dj_ui + rx_dj
+        };
+        let post_rj = (rj_ui * rj_ui + rx_rj * rx_rj).sqrt();
+
+        // Trigger priority per HSPICE `stateye.html`:
+        //   1. Rx AMI CDR `clock_times` when present
+        //   2. External `CLOCK_PORT` crossings under `CLOCK_MODE = 2` (for non-clock data ports)
+        //   3. Ideal uniform UI grid
+        let triggers_ref: Option<&[f64]> = if rx_cdr_triggers.len() >= 100 {
+            Some(&rx_cdr_triggers)
+        } else if Some(j) != clk_port_idx {
+            ext_clock_triggers.as_deref()
+        } else {
+            None
+        };
+
+        Ok(EyeMap::from_bitstream_synced(
             prb_num,
             &wave,
             cfg.ui,
@@ -1271,8 +1526,9 @@ pub fn run_stateye(
             cfg.v_bins,
             eff_ignore,
             cfg.align_center,
-            tot_dj,
-            tot_rj,
+            post_dj,
+            post_rj,
+            triggers_ref,
         ))
     };
 

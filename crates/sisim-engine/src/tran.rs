@@ -179,7 +179,7 @@ pub fn run_tran(
 
     // 3. Time-stepping configuration & breakpoints
     let dt_max = tran.effective_tmax().max(1e-18);
-    let dt_min = (tran.tstop * 1e-12).clamp(1e-18, dt_max * 1e-6);
+    let dt_min = (tran.tstop * 1e-12).clamp(1e-18, (dt_max * 1e-6).max(1e-18));
     let mut dt = (dt_max * 0.25).clamp(dt_min, dt_max);
 
     let breakpoints = circuit.collect_breakpoints(0.0, tran.tstop);

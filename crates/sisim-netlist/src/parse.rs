@@ -16,8 +16,10 @@ pub fn parse_loaded_lines(
     let mut stmts = Vec::with_capacity(lines.len());
     for ll in lines {
         let origin = Origin::top(ll.span).with_include_chain(ll.include_chain.clone());
-        // Fast path for huge `G... FOSTER` lines (30k+ lines in HFSS Ansys exports)
-        if let Some(foster_stmt) = try_parse_foster_fast(&ll.text, &origin, diags) {
+        // Fast path for huge `G... FOSTER` / `G... LAPLACE` lines (30k–190k lines in HFSS/BBS exports)
+        if let Some(foster_stmt) = try_parse_foster_fast(&ll.text, &origin, diags)
+            .or_else(|| try_parse_laplace_fast(&ll.text, &origin, diags))
+        {
             stmts.push(Stmt {
                 kind: StmtKind::Element(foster_stmt),
                 origin,
@@ -110,6 +112,208 @@ fn try_parse_foster_fast(
             pole_re: chunk[2],
             pole_im: chunk[3],
         });
+    }
+
+    Some(ElementCard {
+        name: name.to_string(),
+        kind: ElementKind::FosterVccs {
+            n_pos: n_pos.to_string(),
+            n_neg: n_neg.to_string(),
+            nc_pos: nc_pos.to_string(),
+            nc_neg: nc_neg.to_string(),
+            k0,
+            k1,
+            pairs,
+        },
+    })
+}
+
+/// Fast direct parser for HSPICE Broadband SPICE `Gxxx n+ n- LAPLACE nc+ nc- a0 [a1 ...] / b0 [b1 [b2]]`.
+/// Lowers 0th/1st/2nd-order rational transfer functions (ascending powers of `s`) losslessly into
+/// `ElementKind::FosterVccs` using `FosterBank`'s convention where each `FosterPair` contributes
+/// `2 * Re(res / (s - pole))`.
+fn try_parse_laplace_fast(
+    text: &str,
+    origin: &Origin,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<ElementCard> {
+    let b0 = text.as_bytes().first().copied()?;
+    if !matches!(b0, b'g' | b'G') {
+        return None;
+    }
+    let mut iter = text.split_whitespace();
+    let name = iter.next()?;
+    let n_pos = iter.next()?;
+    let n_neg = iter.next()?;
+    let kw = iter.next()?;
+    if !kw.eq_ignore_ascii_case("laplace") {
+        return None;
+    }
+    let nc_pos = iter.next()?;
+    let nc_neg = iter.next()?;
+
+    let after_prefix = {
+        let ptr_start = text.as_ptr() as usize;
+        let ptr_end = nc_neg.as_ptr() as usize + nc_neg.len();
+        &text[(ptr_end - ptr_start)..]
+    };
+
+    let Some((num_slice, den_slice)) = after_prefix.split_once('/') else {
+        diags.push(Diagnostic::error(
+            E_SYNTAX,
+            format!("LAPLACE element '{name}' missing '/' separating numerator and denominator"),
+            origin.clone(),
+        ));
+        return None;
+    };
+
+    let parse_poly = |slice: &str, diags: &mut Vec<Diagnostic>| -> Option<Vec<f64>> {
+        let mut out = Vec::new();
+        for tok in slice.split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',')) {
+            if tok.is_empty() {
+                continue;
+            }
+            match sisim_expr::parse_number(tok) {
+                Ok(v) => out.push(v),
+                Err(_) => {
+                    diags.push(Diagnostic::error(
+                        E_SYNTAX,
+                        format!("invalid numeric token '{tok}' in LAPLACE element '{name}'"),
+                        origin.clone(),
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    };
+
+    let mut num = parse_poly(num_slice, diags)?;
+    let mut den = parse_poly(den_slice, diags)?;
+    if num.is_empty() || den.is_empty() {
+        diags.push(Diagnostic::error(
+            E_SYNTAX,
+            format!("LAPLACE element '{name}' requires non-empty numerator and denominator"),
+            origin.clone(),
+        ));
+        return None;
+    }
+
+    while den.len() > 1 && den.last() == Some(&0.0) {
+        den.pop();
+    }
+    while num.len() > 1 && num.last() == Some(&0.0) {
+        num.pop();
+    }
+
+    if den.len() > 3 || num.len() > den.len() + usize::from(den.len() == 1) {
+        diags.push(Diagnostic::error(
+            E_SYNTAX,
+            format!(
+                "LAPLACE element '{name}' unsupported rational degree ({} num / {} den coeffs)",
+                num.len(),
+                den.len()
+            ),
+            origin.clone(),
+        ));
+        return None;
+    }
+
+    let k0;
+    let mut k1 = 0.0_f64;
+    let mut pairs: Vec<FosterPair> = Vec::new();
+
+    match den.len() {
+        1 => {
+            let b0 = den[0];
+            if b0 == 0.0 {
+                diags.push(Diagnostic::error(
+                    E_SYNTAX,
+                    format!("LAPLACE element '{name}' has zero denominator"),
+                    origin.clone(),
+                ));
+                return None;
+            }
+            k0 = num[0] / b0;
+            k1 = num.get(1).copied().unwrap_or(0.0) / b0;
+        }
+        2 => {
+            let b0 = den[0];
+            let b1 = den[1];
+            let a0 = num[0];
+            let a1 = num.get(1).copied().unwrap_or(0.0);
+            k0 = a1 / b1;
+            let p = -b0 / b1;
+            let c0 = (a0 + a1 * p) / b1;
+            if c0.abs() > 0.0 {
+                pairs.push(FosterPair {
+                    res_re: 0.5 * c0,
+                    res_im: 0.0,
+                    pole_re: p,
+                    pole_im: 0.0,
+                });
+            }
+        }
+        3 => {
+            let b0 = den[0];
+            let b1 = den[1];
+            let b2 = den[2];
+            let u0 = b0 / b2;
+            let u1 = b1 / b2;
+            let a0 = num[0];
+            let a1 = num.get(1).copied().unwrap_or(0.0);
+            let a2 = num.get(2).copied().unwrap_or(0.0);
+            k0 = a2 / b2;
+            let c0 = (a0 / b2) - k0 * u0;
+            let c1 = (a1 / b2) - k0 * u1;
+
+            let disc = u1 * u1 - 4.0 * u0;
+            if disc < -1e-24 * (u1 * u1).max(1.0) {
+                let p_re = -0.5 * u1;
+                let p_im = 0.5 * (-disc).sqrt();
+                let res_re = 0.5 * c1;
+                let res_im = -(c0 + c1 * p_re) / (2.0 * p_im);
+                pairs.push(FosterPair {
+                    res_re,
+                    res_im,
+                    pole_re: p_re,
+                    pole_im: p_im,
+                });
+            } else {
+                let sqrt_d = disc.max(0.0).sqrt();
+                let q = -0.5 * (u1 + if u1 >= 0.0 { sqrt_d } else { -sqrt_d });
+                let (mut p1, mut p2) = if q.abs() > 0.0 {
+                    (q, u0 / q)
+                } else {
+                    (0.0, 0.0)
+                };
+                if (p1 - p2).abs() <= 1e-7 * (p1.abs() + p2.abs() + 1.0) {
+                    let pm = 0.5 * (p1 + p2);
+                    let dp = 1e-5 * pm.abs().max(1.0);
+                    p1 = pm - dp;
+                    p2 = pm + dp;
+                }
+                let r1 = (c0 + c1 * p1) / (p1 - p2);
+                let r2 = (c0 + c1 * p2) / (p2 - p1);
+                if r1.abs() > 0.0 {
+                    pairs.push(FosterPair {
+                        res_re: 0.5 * r1,
+                        res_im: 0.0,
+                        pole_re: p1,
+                        pole_im: 0.0,
+                    });
+                }
+                if r2.abs() > 0.0 {
+                    pairs.push(FosterPair {
+                        res_re: 0.5 * r2,
+                        res_im: 0.0,
+                        pole_re: p2,
+                        pole_im: 0.0,
+                    });
+                }
+            }
+        }
+        _ => unreachable!(),
     }
 
     Some(ElementCard {
@@ -348,14 +552,33 @@ fn parse_dot_cmd(
                 return None;
             }
             match &args[0] {
-                Field::KeyVal { key, val } => Some(StmtKind::Pat(PatDef {
-                    name: key.clone(),
-                    data: val.clone(),
-                })),
-                _ if args.len() >= 2 => Some(StmtKind::Pat(PatDef {
-                    name: args[0].as_str().to_ascii_lowercase(),
-                    data: args[1].as_str().to_string(),
-                })),
+                Field::KeyVal { key, val } => {
+                    let mut parts = Vec::with_capacity(args.len());
+                    parts.push(val.as_str());
+                    for f in &args[1..] {
+                        parts.push(f.as_str());
+                    }
+                    Some(StmtKind::Pat(PatDef {
+                        name: key.clone(),
+                        data: parts.join(" "),
+                    }))
+                }
+                _ if args.len() >= 2 => {
+                    let start = if args[1].as_str() == "=" { 2 } else { 1 };
+                    if start >= args.len() {
+                        diags.push(Diagnostic::error(
+                            E_SYNTAX,
+                            "malformed .PAT definition",
+                            origin.clone(),
+                        ));
+                        return None;
+                    }
+                    let parts: Vec<&str> = args[start..].iter().map(Field::as_str).collect();
+                    Some(StmtKind::Pat(PatDef {
+                        name: args[0].as_str().to_ascii_lowercase(),
+                        data: parts.join(" "),
+                    }))
+                }
                 _ => {
                     diags.push(Diagnostic::error(
                         E_SYNTAX,
@@ -1493,5 +1716,79 @@ K1 L1 L2 K=0.25
                 ..
             }) if k == "0.25"
         )));
+    }
+
+    #[test]
+    fn parse_laplace_matches_foster_and_concat_pat() {
+        let deck_txt = "\
+BBS LAPLACE and multi-token PAT test
+.pat agg = b1010
+.pat vic = b1100
+.pat pat_dq0 = agg vic agg
+G2727 ref 77 LAPLACE 78 ref
++ 5.0536727237820932e+22
++ 7.1175203883841385e+10
++ /
++ 2.7876451798348954e+23
++ 1.0137776498365216e+12
++ 1
+G2729 ref 77 LAPLACE 78 ref
++ -1.0314854774191981e+07
++ /
++ 7.0924566604537754e+09
++ 1
+.OP
+.END
+";
+        let mut sm = SourceMap::new();
+        let (deck, diags) = parse_str("bbs_test.sp", deck_txt, &mut sm);
+        assert!(diags.is_empty(), "diags: {diags:?}");
+
+        // Verify concatenated .PAT preserved all 3 tokens
+        let pat_dq0 = deck.stmts.iter().find_map(|s| match &s.kind {
+            StmtKind::Pat(p) if p.name == "pat_dq0" => Some(p.data.as_str()),
+            _ => None,
+        });
+        assert_eq!(pat_dq0, Some("agg vic agg"));
+
+        // Verify 2nd-order complex pole G2727 matches Ansys Foster G702 to 1e-12 rel
+        let g2727 = deck
+            .stmts
+            .iter()
+            .find_map(|s| match &s.kind {
+                StmtKind::Element(ElementCard {
+                    name,
+                    kind: ElementKind::FosterVccs { pairs, k0, .. },
+                }) if name == "G2727" => Some((*k0, pairs.clone())),
+                _ => None,
+            })
+            .expect("G2727 parsed");
+        assert_eq!(g2727.0, 0.0);
+        assert_eq!(g2727.1.len(), 1);
+        let p = &g2727.1[0];
+        assert!((p.pole_re - (-5.068_888_249_182_608e11)).abs() < 1.0);
+        assert!((p.pole_im - 1.477_438_227_354_168e11).abs() < 1.0);
+        assert!((p.res_re - 3.558_760_194_192_069e10).abs() < 1.0);
+        assert!((p.res_im - (-4.893_203_489_027_128e10)).abs() < 1.0);
+
+        // Verify 1st-order real pole G2729 matches Ansys Foster G702 to 1e-12 rel
+        let g2729 = deck
+            .stmts
+            .iter()
+            .find_map(|s| match &s.kind {
+                StmtKind::Element(ElementCard {
+                    name,
+                    kind: ElementKind::FosterVccs { pairs, k0, .. },
+                }) if name == "G2729" => Some((*k0, pairs.clone())),
+                _ => None,
+            })
+            .expect("G2729 parsed");
+        assert_eq!(g2729.0, 0.0);
+        assert_eq!(g2729.1.len(), 1);
+        let p1 = &g2729.1[0];
+        assert!((p1.pole_re - (-7.092_456_660_453_775e9)).abs() < 1.0);
+        assert_eq!(p1.pole_im, 0.0);
+        assert!((p1.res_re - (-5.157_427_387_095_991e6)).abs() < 1e-3);
+        assert_eq!(p1.res_im, 0.0);
     }
 }

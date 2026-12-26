@@ -110,6 +110,38 @@ impl ExternalCache {
             return;
         }
 
+        let mut str_params: HashMap<String, String> = HashMap::new();
+        for stmt in stmts {
+            if let StmtKind::Param(defs) = &stmt.kind {
+                for def in defs {
+                    if let sisim_netlist::ParamDef::Var { name, expr } = def
+                        && let Some(s) = crate::params::parse_str_param_literal(expr)
+                    {
+                        str_params.insert(name.to_ascii_lowercase(), s);
+                    }
+                }
+            }
+        }
+        let resolve_path_ref = |v: &str| -> String {
+            if let Some(s) = crate::params::parse_str_param_literal(v) {
+                return s;
+            }
+            if let Some(ident) = crate::params::parse_str_param_ref(v) {
+                if let Some(s) = str_params.get(&ident.to_ascii_lowercase()) {
+                    return s.clone();
+                }
+                return ident.to_string();
+            }
+            let trimmed = v.trim();
+            if !trimmed.starts_with('\'')
+                && !trimmed.starts_with('"')
+                && let Some(s) = str_params.get(&trimmed.to_ascii_lowercase())
+            {
+                return s.clone();
+            }
+            trimmed.trim_matches(|c| c == '\'' || c == '"').to_string()
+        };
+
         let mut ts_paths: BTreeSet<PathBuf> = BTreeSet::new();
         let mut ibis_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -118,22 +150,9 @@ impl ExternalCache {
             match &stmt.kind {
                 StmtKind::Model(mc) if mc.model_type.eq_ignore_ascii_case("s") => {
                     for (k, v) in &mc.params {
-                        if k.eq_ignore_ascii_case("tstonefile")
-                            && let Some(resolved) = search.resolve(cur_path, v)
-                        {
-                            let key = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-                            if !self.touchstone.contains_key(&key) {
-                                ts_paths.insert(key);
-                            }
-                        }
-                    }
-                }
-                StmtKind::Element(ec) => match &ec.kind {
-                    ElementKind::SParam { params, .. } => {
-                        for (k, v) in params {
-                            if k.eq_ignore_ascii_case("tstonefile")
-                                && let Some(resolved) = search.resolve(cur_path, v)
-                            {
+                        if k.eq_ignore_ascii_case("tstonefile") {
+                            let resolved_ref = resolve_path_ref(v);
+                            if let Some(resolved) = search.resolve(cur_path, &resolved_ref) {
                                 let key = std::fs::canonicalize(&resolved).unwrap_or(resolved);
                                 if !self.touchstone.contains_key(&key) {
                                     ts_paths.insert(key);
@@ -141,14 +160,30 @@ impl ExternalCache {
                             }
                         }
                     }
+                }
+                StmtKind::Element(ec) => match &ec.kind {
+                    ElementKind::SParam { params, .. } => {
+                        for (k, v) in params {
+                            if k.eq_ignore_ascii_case("tstonefile") {
+                                let resolved_ref = resolve_path_ref(v);
+                                if let Some(resolved) = search.resolve(cur_path, &resolved_ref) {
+                                    let key = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                                    if !self.touchstone.contains_key(&key) {
+                                        ts_paths.insert(key);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ElementKind::Ibis { params, .. } => {
                         for (k, v) in params {
-                            if k.eq_ignore_ascii_case("file")
-                                && let Some(resolved) = search.resolve(cur_path, v)
-                            {
-                                let key = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-                                if !self.ibis.contains_key(&key) {
-                                    ibis_paths.insert(key);
+                            if k.eq_ignore_ascii_case("file") {
+                                let resolved_ref = resolve_path_ref(v);
+                                if let Some(resolved) = search.resolve(cur_path, &resolved_ref) {
+                                    let key = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                                    if !self.ibis.contains_key(&key) {
+                                        ibis_paths.insert(key);
+                                    }
                                 }
                             }
                         }

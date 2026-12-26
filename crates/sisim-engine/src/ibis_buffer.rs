@@ -236,7 +236,16 @@ fn interp_vt(pts: &[(f64, f64)], t: f64) -> (f64, f64) {
     if pts.is_empty() {
         return (0.0, 0.0);
     }
-    if t <= pts[0].0 {
+    if t < pts[0].0 {
+        return (pts[0].1, 0.0);
+    }
+    if t == pts[0].0 {
+        if pts.len() >= 2 {
+            let dt = pts[1].0 - pts[0].0;
+            if dt > 1e-30 {
+                return (pts[0].1, (pts[1].1 - pts[0].1) / dt);
+            }
+        }
         return (pts[0].1, 0.0);
     }
     let last = *pts.last().unwrap();
@@ -354,10 +363,6 @@ fn extract_switch_table(
                 let mut prev_kd = kd_start;
 
                 for (k, &tau) in grid.iter().enumerate() {
-                    if k == 0 {
-                        table.push((0.0, ku_start, kd_start));
-                        continue;
-                    }
                     if k == last_idx {
                         table.push((t_end, ku_end, kd_end));
                         continue;
@@ -391,8 +396,8 @@ fn extract_switch_table(
                     let (ku, kd) = if det.abs() > 1e-10 {
                         let ku_raw = (rhs1 * ipd2 - rhs2 * ipd1) / det;
                         let kd_raw = (ipu1 * rhs2 - ipu2 * rhs1) / det;
-                        let ku_c = ku_raw.clamp(0.0, 4.0);
-                        let kd_c = kd_raw.clamp(0.0, 4.0);
+                        let ku_c = ku_raw.clamp(-1.5, 4.0);
+                        let kd_c = kd_raw.clamp(-1.5, 4.0);
                         prev_ku = ku_c;
                         prev_kd = kd_c;
                         (ku_c, kd_c)
@@ -865,18 +870,11 @@ impl IbisRuntime {
             return if rising { (1.0, 0.0) } else { (0.0, 1.0) };
         }
         let (ku_tab, kd_tab) = sw.eval(tau);
-        let (ku_tab0, kd_tab0) = sw
-            .pts
-            .first()
-            .map(|&(_, u, d)| (u, d))
-            .unwrap_or(if rising { (0.0, 1.0) } else { (1.0, 0.0) });
-        let decay = if t_dur > 1e-15 {
-            (1.0 - tau / t_dur).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let ku = (ku_tab + (ku_start - ku_tab0) * decay).clamp(0.0, 4.0);
-        let kd = (kd_tab + (kd_start - kd_tab0) * decay).clamp(0.0, 4.0);
+        let (ku_ideal0, kd_ideal0) = if rising { (0.0, 1.0) } else { (1.0, 0.0) };
+        let t_blend = t_dur.clamp(1e-15, 40e-12);
+        let decay = (1.0 - tau / t_blend).clamp(0.0, 1.0);
+        let ku = (ku_tab + (ku_start - ku_ideal0) * decay).clamp(-1.5, 4.0);
+        let kd = (kd_tab + (kd_start - kd_ideal0) * decay).clamp(-1.5, 4.0);
         (ku, kd)
     }
 
@@ -1141,20 +1139,21 @@ impl IbisRuntime {
         i_ab: f64,
         g: f64,
     ) {
-        let i_eq = i_ab - g * v_ab;
+        let g_jac = g.max(0.0);
+        let i_eq = i_ab - g_jac * v_ab;
         if !a.is_ground() {
             let ia = a.index() - 1;
-            tb.add(ia, ia, g);
+            tb.add(ia, ia, g_jac);
             if !b.is_ground() {
-                tb.add(ia, b.index() - 1, -g);
+                tb.add(ia, b.index() - 1, -g_jac);
             }
             rhs[ia] -= i_eq;
         }
         if !b.is_ground() {
             let ib = b.index() - 1;
-            tb.add(ib, ib, g);
+            tb.add(ib, ib, g_jac);
             if !a.is_ground() {
-                tb.add(ib, a.index() - 1, -g);
+                tb.add(ib, a.index() - 1, -g_jac);
             }
             rhs[ib] += i_eq;
         }
@@ -1228,7 +1227,7 @@ impl IbisRuntime {
         };
 
         // 2. Pulldown: I_into_pad = K_sso_pd(V_pd) * Kd * I_pd(V_pad - V_pd), flows pad -> nd_pd
-        if kd > 0.0 && !self.pulldown.is_empty() {
+        if kd.abs() > 1e-12 && !self.pulldown.is_empty() {
             let v_tab = v_pad - v_pd;
             let (i_raw, g_raw) = self.pulldown.eval(v_tab);
             let kd_eff = kd * k_sso_pd;
@@ -1255,7 +1254,7 @@ impl IbisRuntime {
         }
 
         // 3. Pullup: I_into_pad = K_sso_pu(V_pu) * Ku * I_pu(V_pu - V_pad), flows pad -> nd_pu;
-        if ku > 0.0 && !self.pullup.is_empty() {
+        if ku.abs() > 1e-12 && !self.pullup.is_empty() {
             let v_tab = v_pu - v_pad;
             let (i_raw, g_raw) = self.pullup.eval(v_tab);
             let ku_eff = ku * k_sso_pu;
@@ -1348,7 +1347,7 @@ impl IbisRuntime {
                 }
                 if !sub.pulldown.is_empty() {
                     let w = if driving { kd } else { 1.0 };
-                    if w > 0.0 {
+                    if w.abs() > 1e-12 {
                         let v_tab = v_pad - v_pd;
                         let (i_raw, g_raw) = sub.pulldown.eval(v_tab);
                         Self::stamp_nonlinear_branch(
@@ -1364,7 +1363,7 @@ impl IbisRuntime {
                 }
                 if !sub.pullup.is_empty() {
                     let w = if driving { ku } else { 1.0 };
-                    if w > 0.0 {
+                    if w.abs() > 1e-12 {
                         let v_tab = v_pu - v_pad;
                         let (i_raw, g_raw) = sub.pullup.eval(v_tab);
                         Self::stamp_nonlinear_branch(

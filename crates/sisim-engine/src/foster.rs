@@ -86,6 +86,7 @@ pub struct FosterBank {
     gammas: Vec<Complex64>,
     /// Cache-dense mirror of `states[i].x_hist` for fast random reads inside `prepare_step`.
     x_hists: Vec<Complex64>,
+    inst_map: HashMap<(NodeId, NodeId, NodeId, NodeId), usize>,
     instances: Vec<FosterInstance>,
     total_terms: usize,
     last_h: f64,
@@ -158,19 +159,31 @@ impl FosterBank {
         }
 
         self.total_terms += terms.len();
-        self.instances.push(FosterInstance {
-            n_pos,
-            n_neg,
-            nc_pos,
-            nc_neg,
-            k0,
-            k1,
-            dc_gm,
-            terms,
-            u_prev_committed: 0.0,
-            gm_inst: dc_gm,
-            i_hist: 0.0,
-        });
+        let inst_key = (n_pos, n_neg, nc_pos, nc_neg);
+        if let Some(&inst_idx) = self.inst_map.get(&inst_key) {
+            let inst = &mut self.instances[inst_idx];
+            inst.k0 += k0;
+            inst.k1 += k1;
+            inst.dc_gm += dc_gm;
+            inst.gm_inst = inst.dc_gm;
+            inst.terms.extend(terms);
+        } else {
+            let inst_idx = self.instances.len();
+            self.inst_map.insert(inst_key, inst_idx);
+            self.instances.push(FosterInstance {
+                n_pos,
+                n_neg,
+                nc_pos,
+                nc_neg,
+                k0,
+                k1,
+                dc_gm,
+                terms,
+                u_prev_committed: 0.0,
+                gm_inst: dc_gm,
+                i_hist: 0.0,
+            });
+        }
     }
 
     #[inline]

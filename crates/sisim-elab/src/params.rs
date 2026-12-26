@@ -17,7 +17,36 @@ pub struct UserFunc {
 #[derive(Debug, Default, Clone)]
 pub struct ParamScope {
     pub values: HashMap<String, f64>,
+    pub strings: HashMap<String, String>,
     pub funcs: HashMap<String, UserFunc>,
+}
+
+/// Parse an HSPICE `str('...')` / `str("...")` quoted string parameter literal.
+/// Does NOT treat unquoted `str(ParamName)` references or plain `'datar/2'` expressions as literals.
+pub fn parse_str_param_literal(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 6 && trimmed[..4].eq_ignore_ascii_case("str(") && trimmed.ends_with(')') {
+        let inner = trimmed[4..trimmed.len() - 1].trim();
+        if inner.len() >= 2
+            && ((inner.starts_with('\'') && inner.ends_with('\''))
+                || (inner.starts_with('"') && inner.ends_with('"')))
+        {
+            return Some(inner[1..inner.len() - 1].to_string());
+        }
+    }
+    None
+}
+
+/// Parse an HSPICE `str(ParamName)` unquoted string parameter reference.
+pub fn parse_str_param_ref(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 5 && trimmed[..4].eq_ignore_ascii_case("str(") && trimmed.ends_with(')') {
+        let inner = trimmed[4..trimmed.len() - 1].trim();
+        if !inner.is_empty() && !inner.starts_with('\'') && !inner.starts_with('"') {
+            return Some(inner);
+        }
+    }
+    None
 }
 
 impl ParamScope {
@@ -30,7 +59,38 @@ impl ParamScope {
     }
 
     pub fn insert_val(&mut self, name: &str, value: f64) {
-        self.values.insert(name.to_ascii_lowercase(), value);
+        let lname = name.to_ascii_lowercase();
+        self.strings.remove(&lname);
+        self.values.insert(lname, value);
+    }
+
+    pub fn insert_str(&mut self, name: &str, value: String) {
+        let lname = name.to_ascii_lowercase();
+        self.values.remove(&lname);
+        self.strings.insert(lname, value);
+    }
+
+    /// Resolve a parameter value as a string: handles inline `str('...')`, `str(ParamName)`,
+    /// bare named string `.PARAM` references, or literal quoted/unquoted tokens.
+    pub fn resolve_str(&self, raw: &str) -> String {
+        if let Some(s) = parse_str_param_literal(raw) {
+            return s;
+        }
+        if let Some(ident) = parse_str_param_ref(raw) {
+            let lname = ident.to_ascii_lowercase();
+            if let Some(s) = self.strings.get(&lname) {
+                return s.clone();
+            }
+            return ident.to_string();
+        }
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('\'') && !trimmed.starts_with('"') {
+            let lname = trimmed.to_ascii_lowercase();
+            if let Some(s) = self.strings.get(&lname) {
+                return s.clone();
+            }
+        }
+        trimmed.trim_matches(|c| c == '\'' || c == '"').to_string()
     }
 
     /// Evaluate a string that is either a bare engineering number or an HSPICE expression.
@@ -97,7 +157,17 @@ impl ParamScope {
                 },
                 ParamDef::Var { name, expr } => {
                     let lname = name.to_ascii_lowercase();
-                    if let Ok(v) = parse_number(expr.trim()) {
+                    if let Some(s) = parse_str_param_literal(expr) {
+                        self.values.remove(&lname);
+                        self.strings.insert(lname, s);
+                    } else if let Some(ident) = parse_str_param_ref(expr) {
+                        pending.push((
+                            lname,
+                            Expr::Ident(ident.to_ascii_lowercase()),
+                            origin.clone(),
+                        ));
+                    } else if let Ok(v) = parse_number(expr.trim()) {
+                        self.strings.remove(&lname);
                         self.values.insert(lname, v);
                     } else {
                         match parse_expr(expr) {
@@ -115,14 +185,24 @@ impl ParamScope {
             }
         }
 
-        // Fixed-point resolution
+        // Fixed-point resolution (handles both numeric expressions and string param aliases)
         let mut made_progress = true;
         while made_progress && !pending.is_empty() {
             made_progress = false;
             let mut next_pending = Vec::new();
             for (name, expr, origin) in pending {
+                if let Expr::Ident(ref other) = expr
+                    && !self.values.contains_key(other)
+                    && let Some(s) = self.strings.get(other).cloned()
+                {
+                    self.values.remove(&name);
+                    self.strings.insert(name, s);
+                    made_progress = true;
+                    continue;
+                }
                 match eval_expr(&expr, self) {
                     Ok(v) => {
+                        self.strings.remove(&name);
                         self.values.insert(name, v);
                         made_progress = true;
                     }
@@ -155,7 +235,12 @@ impl ParamScope {
             } else {
                 let missing = deps
                     .into_iter()
-                    .find(|d| !self.values.contains_key(d) && d != "pi" && d != "e")
+                    .find(|d| {
+                        !self.values.contains_key(d)
+                            && !self.strings.contains_key(d)
+                            && d != "pi"
+                            && d != "e"
+                    })
                     .unwrap_or_else(|| "?".to_string());
                 diags.push(Diagnostic::error(
                     E_UNDEF_PARAM,
@@ -214,5 +299,73 @@ impl EvalContext for ParamScope {
             local.values.insert(p.clone(), v);
         }
         Some(eval_expr(&func.body, &local))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_params_and_numeric_override() {
+        let mut scope = ParamScope::new();
+        let mut diags = Vec::new();
+        let origin = Origin::synthetic();
+        let defs = vec![
+            (
+                ParamDef::Var {
+                    name: "SoC_IBIS_FILE".into(),
+                    expr: "str('ibis/d1b_lp5x_mobile_r6.ibs')".into(),
+                },
+                origin.clone(),
+            ),
+            (
+                ParamDef::Var {
+                    name: "ALIAS_FILE".into(),
+                    expr: "SoC_IBIS_FILE".into(),
+                },
+                origin.clone(),
+            ),
+            (
+                ParamDef::Var {
+                    name: "IBIS_CORNER".into(),
+                    expr: "-1".into(),
+                },
+                origin.clone(),
+            ),
+            (
+                ParamDef::Var {
+                    name: "datar".into(),
+                    expr: "8.533G".into(),
+                },
+                origin.clone(),
+            ),
+            (
+                ParamDef::Var {
+                    name: "ui".into(),
+                    expr: "'1/datar'".into(),
+                },
+                origin.clone(),
+            ),
+        ];
+        scope.define_batch(&defs, &mut diags);
+        assert!(diags.is_empty(), "diags: {diags:?}");
+        assert_eq!(
+            scope.resolve_str("SoC_IBIS_FILE"),
+            "ibis/d1b_lp5x_mobile_r6.ibs"
+        );
+        assert_eq!(
+            scope.resolve_str("str(SoC_IBIS_FILE)"),
+            "ibis/d1b_lp5x_mobile_r6.ibs"
+        );
+        assert_eq!(
+            scope.resolve_str("ALIAS_FILE"),
+            "ibis/d1b_lp5x_mobile_r6.ibs"
+        );
+        assert_eq!(
+            scope.eval_str("IBIS_CORNER", &origin, &mut diags),
+            Some(-1.0)
+        );
+        assert!((scope.eval_str("ui", &origin, &mut diags).unwrap() - 1.0 / 8.533e9).abs() < 1e-22);
     }
 }
