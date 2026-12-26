@@ -328,6 +328,13 @@ pub struct ComponentSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct AmiExecutable {
+    pub platform: String,
+    pub shared_lib: String,
+    pub param_file: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct IbisModel {
     pub name: String,
     pub model_type: ModelType,
@@ -361,6 +368,7 @@ pub struct IbisModel {
     pub falling_waveforms: Vec<VtWaveform>,
     pub add_submodels: Vec<AddedSubmodel>,
     pub submodels: Vec<ResolvedSubmodel>,
+    pub algorithmic_model: Vec<AmiExecutable>,
     pub line: usize,
 }
 
@@ -397,6 +405,7 @@ impl IbisModel {
             falling_waveforms: Vec::new(),
             add_submodels: Vec::new(),
             submodels: Vec::new(),
+            algorithmic_model: Vec::new(),
             line,
         }
     }

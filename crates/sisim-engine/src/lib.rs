@@ -2,6 +2,7 @@
 // Copyright 2026 The SISim Authors
 
 pub mod ac;
+pub mod ami_client;
 pub mod circuit;
 pub mod foster;
 pub mod ibis_buffer;
@@ -9,18 +10,20 @@ pub mod linalg;
 pub mod op;
 pub mod parallel;
 pub mod sparam;
+pub mod stateye;
 pub mod tline_ideal;
 pub mod tran;
 
-use sisim_ir::{Analysis, Backend, DeviceKind, RunStats, SimJob};
+use sisim_ir::{Analysis, Backend, RunStats, SimJob};
 use sisim_source::Diagnostic;
-use sisim_source::code::{E_CAP_AMI, E_CAP_STATEYE, E_IO_ERROR};
+use sisim_source::code::E_IO_ERROR;
 use sisim_wave::{RunStatus, WaveHeader, WaveSink};
 
 use crate::ac::run_ac;
 use crate::circuit::EngineCircuit;
 use crate::linalg::LinearSolver;
 use crate::op::solve_op;
+use crate::stateye::{parse_stateye_config, run_stateye};
 use crate::tran::run_tran;
 
 pub use crate::linalg::SolverKind;
@@ -28,6 +31,7 @@ pub use crate::op::solve_job_dcop;
 pub use crate::parallel::{
     DEFAULT_MAX_AUTO_THREADS, install_pool, par_enabled, resolve_num_threads,
 };
+pub use crate::stateye::check_ami_model;
 
 #[derive(Debug, Clone)]
 pub struct NativeBackend {
@@ -53,26 +57,10 @@ impl Backend for NativeBackend {
 
     fn check(&self, job: &SimJob) -> Result<(), Vec<Diagnostic>> {
         let mut diags = Vec::new();
-        if matches!(job.analysis, Analysis::StatEye(_)) {
-            diags.push(Diagnostic::error(
-                E_CAP_STATEYE,
-                "statistical eye analysis (`.STATEYE`) is not supported by the M3 transient engine; requires M4 statistical-eye & AMI support",
-                job.analysis_origin.clone(),
-            ));
-        }
-        for dev in &job.circuit.devices {
-            if let DeviceKind::Port(p) = &dev.kind
-                && p.ami_obj.is_some()
-            {
-                diags.push(Diagnostic::error(
-                    E_CAP_AMI,
-                    format!(
-                        "port '{}' references an IBIS-AMI model (`ami_obj`), which is not supported by the M3 transient engine",
-                        dev.name
-                    ),
-                    dev.origin.clone(),
-                ));
-            }
+        if let Analysis::StatEye(se) = &job.analysis
+            && let Err(d) = parse_stateye_config(se, job)
+        {
+            diags.push(*d);
         }
         if diags.is_empty() { Ok(()) } else { Err(diags) }
     }
@@ -82,6 +70,9 @@ impl Backend for NativeBackend {
 
         let solver_kind = self.solver;
         install_pool(self.threads, || {
+            if let Analysis::StatEye(se) = &job.analysis {
+                return run_stateye(job, se, solver_kind, sink);
+            }
             let mut circuit = EngineCircuit::compile(job)?;
             let mut solver = LinearSolver::new(solver_kind);
 
@@ -136,7 +127,7 @@ impl Backend for NativeBackend {
                 }
                 Analysis::Tran(t) => run_tran(job, t, &mut circuit, &mut solver, sink),
                 Analysis::Ac(ac) => run_ac(job, ac, &mut circuit, &mut solver, sink),
-                Analysis::StatEye(_) => unreachable!("rejected in check()"),
+                Analysis::StatEye(_) => unreachable!("handled above"),
             }
         })
     }

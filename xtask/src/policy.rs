@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 
 fn layer_of(crate_name: &str) -> Option<u8> {
     match crate_name {
-        "sisim-source" | "sisim-wave" | "sisim-linalg" => Some(0),
-        "sisim-expr" | "sisim-netlist" | "sisim-touchstone" | "sisim-ibis" => Some(1),
+        "sisim-source" | "sisim-wave" | "sisim-linalg" | "sisim-ami-worker" => Some(0),
+        "sisim-expr" | "sisim-netlist" | "sisim-touchstone" | "sisim-ibis" | "sisim-field2d" => {
+            Some(1)
+        }
         "sisim-ir" => Some(2),
         "sisim-elab" | "sisim-fit" => Some(3),
         "sisim-engine" | "sisim-ngspice" => Some(4),
@@ -95,6 +97,20 @@ pub fn check_policy(root: &Path) -> Result<(), String> {
                 .and_then(|n| n.as_str())
                 .ok_or_else(|| format!("missing package.name in {}", manifest.display()))?
                 .to_string();
+            // Enforce `#![forbid(unsafe_code)]` via `[lints] workspace = true` on every crate
+            // except the isolated C-ABI FFI worker binary `sisim-ami-worker`.
+            if pkg_name != "sisim-ami-worker" {
+                let inherits_ws = val
+                    .get("lints")
+                    .and_then(|l| l.get("workspace"))
+                    .and_then(|w| w.as_bool())
+                    .unwrap_or(false);
+                if !inherits_ws {
+                    errors.push(format!(
+                        "Crate {pkg_name} must inherit `[lints] workspace = true` (unsafe_code = forbid)"
+                    ));
+                }
+            }
             let mut sisim_deps = BTreeSet::new();
             if let Some(deps) = val.get("dependencies").and_then(|d| d.as_table()) {
                 for dep_name in deps.keys() {

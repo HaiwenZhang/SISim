@@ -9,6 +9,7 @@ pub mod measure;
 pub mod memory;
 pub mod raw;
 pub mod sink;
+pub mod stateye;
 pub mod validate;
 
 pub use compare::{
@@ -23,4 +24,5 @@ pub use measure::{
 pub use memory::{MemorySink, Waveforms};
 pub use raw::{RawPlot, RawSink, read_raw_file};
 pub use sink::WaveSink;
+pub use stateye::EyeMap;
 pub use validate::{ValidationError, validate_waveforms};

@@ -19,7 +19,9 @@ use sisim_wave::{
 pub use crate::measure::{evaluate_job_measures, measure_file_ext};
 
 pub use sisim_engine::SolverKind as NativeSolver;
-pub use sisim_engine::{DEFAULT_MAX_AUTO_THREADS, install_pool, par_enabled, resolve_num_threads};
+pub use sisim_engine::{
+    DEFAULT_MAX_AUTO_THREADS, check_ami_model, install_pool, par_enabled, resolve_num_threads,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -786,6 +788,224 @@ mod tests {
             assert!((s11.re - 1.0 / 3.0).abs() < 1e-6 && s11.im.abs() < 1e-6);
             assert!((s21.re - 2.0 / 3.0).abs() < 1e-6 && s21.im.abs() < 1e-6);
         }
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stateye_with_synthetic_ami_cdylib_and_builtin_ffe_dfe() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sisim_stateye_ami_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let out_dir = tmp_dir.join("out");
+
+        // 1. Compile a tiny clean-room synthetic Rust cdylib exporting AMI_Init / AMI_GetWave / AMI_Close
+        //    that acts as a 1.5x gain Rx amplifier in AMI_GetWave.
+        let plugin_rs = tmp_dir.join("synth_rx_ami.rs");
+        let plugin_so = tmp_dir.join(if cfg!(target_os = "macos") {
+            "libsynth_rx_ami.dylib"
+        } else {
+            "libsynth_rx_ami.so"
+        });
+        fs::write(
+            &plugin_rs,
+            r#"
+use std::ffi::{c_char, c_double, c_long, c_void};
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn AMI_Init(
+    _impulse_matrix: *mut c_double,
+    _row_size: c_long,
+    _aggressors: c_long,
+    _sample_interval: c_double,
+    _bit_time: c_double,
+    _ami_parameters_in: *const c_char,
+    ami_parameters_out: *mut *mut c_char,
+    ami_memory_handle: *mut *mut c_void,
+    msg: *mut *mut c_char,
+) -> c_long {
+    static OUT: &[u8] = b"(synth_rx (Gain 1.5))\0";
+    static MSG: &[u8] = b"synth_rx init ok\0";
+    if !ami_parameters_out.is_null() {
+        unsafe { *ami_parameters_out = OUT.as_ptr() as *mut c_char; }
+    }
+    if !ami_memory_handle.is_null() {
+        unsafe { *ami_memory_handle = std::ptr::dangling_mut::<c_void>(); }
+    }
+    if !msg.is_null() {
+        unsafe { *msg = MSG.as_ptr() as *mut c_char; }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn AMI_GetWave(
+    wave: *mut c_double,
+    wave_size: c_long,
+    _clock_times: *mut c_double,
+    ami_parameters_out: *mut *mut c_char,
+    _ami_memory: *mut c_void,
+) -> c_long {
+    static OUT: &[u8] = b"(synth_rx (Gain 1.5))\0";
+    if !wave.is_null() && wave_size > 0 {
+        let slice = unsafe { std::slice::from_raw_parts_mut(wave, wave_size as usize) };
+        for x in slice {
+            *x *= 1.5;
+        }
+    }
+    if !ami_parameters_out.is_null() {
+        unsafe { *ami_parameters_out = OUT.as_ptr() as *mut c_char; }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn AMI_Close(_ami_memory: *mut c_void) -> c_long {
+    1
+}
+"#,
+        )
+        .unwrap();
+        let compile_status = std::process::Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-type=cdylib",
+                "-O",
+                plugin_rs.to_str().unwrap(),
+                "-o",
+                plugin_so.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke rustc for synthetic AMI cdylib");
+        assert!(compile_status.success(), "rustc cdylib compile failed");
+
+        let ami_file = tmp_dir.join("synth_rx.ami");
+        fs::write(
+            &ami_file,
+            "(synth_rx\n\
+               (Reserved_Parameters\n\
+                 (AMI_Version (Usage Info) (Type String) (Value \"7.2\"))\n\
+                 (Init_Returns_Impulse (Usage Info) (Type Boolean) (Value True))\n\
+                 (GetWave_Exists (Usage Info) (Type Boolean) (Value True))\n\
+                 (Ignore_Bits (Usage Info) (Type Integer) (Value 10))\n\
+               )\n\
+               (Model_Specific\n\
+                 (Gain (Usage In) (Type Float) (Value 1.5))\n\
+               )\n\
+             )\n",
+        )
+        .unwrap();
+
+        // Verify `check_ami_model` via isolated `sisim-ami-worker`
+        let summary = check_ami_model(&plugin_so, &ami_file, 100e-12, 64)
+            .expect("check_ami_model should pass on synthetic cdylib");
+        assert!(summary.contains("AMI OK: root='synth_rx'"), "{summary}");
+        assert!(summary.contains("AMI_Close(status=1)"), "{summary}");
+
+        // 2. Run `.STATEYE` on a lossy RC channel: baseline vs synthetic Rx AMI vs built-in FFE+DFE
+        let base_deck = tmp_dir.join("eye_base.sp");
+        fs::write(
+            &base_deck,
+            "* Baseline StatEye RC channel\n\
+             P1 in 0 PORT=1 Z0=50 LFSR 0 1.0 0 10p 10p 10g 80 [7,6]\n\
+             R1 in out 50\n\
+             C1 out 0 0.6p\n\
+             P2 out 0 PORT=2 Z0=1e9\n\
+             .stateye T=100p TRF=10p INCIDENT_PORT=1 PROBE_PORT=2 MAX_BITS=600 IGNORE_BITS=20 SAMPLES_PER_UI=64 V_BINS=100\n\
+             .print stateye eye(2)\n\
+             .measure stateye heye_base Heye 2\n\
+             .measure stateye veye_base Veye 2\n\
+             .end\n",
+        )
+        .unwrap();
+        let res_base = run_netlist(
+            &base_deck,
+            &RunConfig {
+                out_dir: Some(out_dir.join("base")),
+                threads: 2,
+                ..RunConfig::default()
+            },
+        )
+        .expect("baseline stateye should succeed");
+        let get_m = |res: &RunOutput, name: &str| -> f64 {
+            res.measurements[0]
+                .iter()
+                .find(|r| r.name == name)
+                .and_then(|r| r.value)
+                .unwrap_or(0.0)
+        };
+        let heye_base = get_m(&res_base, "heye_base");
+        let veye_base = get_m(&res_base, "veye_base");
+        assert!(
+            heye_base > 30e-12 && veye_base > 0.1,
+            "base h={heye_base} v={veye_base}"
+        );
+        assert!(out_dir.join("base/printSte/data_map_2").exists());
+
+        // Same channel with synthetic 1.5x Rx AMI plugin
+        let ami_deck = tmp_dir.join("eye_ami.sp");
+        fs::write(
+            &ami_deck,
+            format!(
+                "* StatEye with synthetic Rx AMI cdylib\n\
+                 P1 in 0 PORT=1 Z0=50 LFSR 0 1.0 0 10p 10p 10g 80 [7,6]\n\
+                 R1 in out 50\n\
+                 C1 out 0 0.6p\n\
+                 P2 out 0 PORT=2 Z0=1e9 AMI_REMOVE_DC_OFFSET=1 AMI_OBJ='{}' AMI_PARAM='{}'\n\
+                 .stateye T=100p TRF=10p INCIDENT_PORT=1 PROBE_PORT=2 MAX_BITS=600 IGNORE_BITS=20 SAMPLES_PER_UI=64 V_BINS=100\n\
+                 .measure stateye heye_ami Heye 2\n\
+                 .measure stateye veye_ami Veye 2\n\
+                 .end\n",
+                plugin_so.display(),
+                ami_file.display()
+            ),
+        )
+        .unwrap();
+        let res_ami = run_netlist(
+            &ami_deck,
+            &RunConfig {
+                out_dir: Some(out_dir.join("ami")),
+                threads: 2,
+                ..RunConfig::default()
+            },
+        )
+        .expect("AMI stateye should succeed");
+        let veye_ami = get_m(&res_ami, "veye_ami");
+        assert!(
+            veye_ami > 1.35 * veye_base,
+            "expected 1.5x Rx AMI gain to enlarge veye: base={veye_base}, ami={veye_ami}"
+        );
+
+        // Same channel with built-in P-port Tx FFE + Rx DFE in pure statistical mode
+        let eq_deck = tmp_dir.join("eye_eq.sp");
+        fs::write(
+            &eq_deck,
+            "* StatEye with built-in Tx FFE and Rx DFE\n\
+             P1 in 0 PORT=1 Z0=50 LFSR 0 1.0 0 10p 10p 10g 80 [7,6] FFE=\"1.0,-0.2\"\n\
+             R1 in out 50\n\
+             C1 out 0 0.6p\n\
+             P2 out 0 PORT=2 Z0=1e9 DFE=\"0.08\"\n\
+             .stateye T=100p TRF=10p INCIDENT_PORT=1 PROBE_PORT=2 STAT_ONLY=1 SAMPLES_PER_UI=64 V_BINS=100\n\
+             .measure stateye heye_eq Heye 2\n\
+             .measure stateye veye_eq Veye 2\n\
+             .end\n",
+        )
+        .unwrap();
+        let res_eq = run_netlist(
+            &eq_deck,
+            &RunConfig {
+                out_dir: Some(out_dir.join("eq")),
+                threads: 2,
+                ..RunConfig::default()
+            },
+        )
+        .expect("built-in FFE/DFE statistical stateye should succeed");
+        let heye_eq = get_m(&res_eq, "heye_eq");
+        let veye_eq = get_m(&res_eq, "veye_eq");
+        assert!(
+            heye_eq > 30e-12 && veye_eq > 0.1,
+            "eq h={heye_eq} v={veye_eq}"
+        );
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

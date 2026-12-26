@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sisim::{
-    BackendKind, NativeSolver, OutputFormat, RunConfig, check_netlist,
+    BackendKind, NativeSolver, OutputFormat, RunConfig, check_ami_model, check_netlist,
     convert_touchstone_to_spice_with_threads, resolve_num_threads, run_netlist,
 };
 use sisim_wave::{compare_waveforms, read_raw_file};
@@ -97,6 +97,19 @@ enum Command {
         /// Maximum allowed absolute voltage difference in Volts.
         #[arg(long, default_value_t = 5e-3)]
         tol: f64,
+    },
+    /// Validate an IBIS-AMI `.so`/`.dll` library and `.ami` parameter file in an isolated worker.
+    Amicheck {
+        /// Path to the IBIS-AMI shared library (`.so` / `.dll`).
+        ami_obj: PathBuf,
+        /// Path to the `.ami` parameter file.
+        ami_param: PathBuf,
+        /// Bit time (UI) in seconds (default 156.25 ps = 6.4 Gbps).
+        #[arg(long, default_value_t = 156.25e-12)]
+        ui: f64,
+        /// Samples per UI (default 200).
+        #[arg(long, default_value_t = 200)]
+        samples_per_ui: usize,
     },
     /// Convert a Touchstone (.sNp) file into a passive broadband SPICE .SUBCKT macromodel.
     SparamToSpice {
@@ -240,6 +253,21 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some(Command::Amicheck {
+            ami_obj,
+            ami_param,
+            ui,
+            samples_per_ui,
+        }) => match check_ami_model(&ami_obj, &ami_param, ui, samples_per_ui) {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("amicheck error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some(Command::SparamToSpice {
             input,
             out,

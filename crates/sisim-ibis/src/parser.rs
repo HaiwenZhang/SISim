@@ -153,6 +153,7 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
         Ramp,
         RisingWaveform,
         FallingWaveform,
+        AlgorithmicModel,
         Ignore,
     }
 
@@ -378,6 +379,12 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
                     );
                     break;
                 }
+                "algorithmic model" => {
+                    section = Section::AlgorithmicModel;
+                }
+                "end algorithmic model" => {
+                    section = Section::ModelHeader;
+                }
                 "submodel" => {
                     flush_active(
                         section,
@@ -400,6 +407,19 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
 
         // Body lines inside current section
         match section {
+            Section::AlgorithmicModel => {
+                let toks: Vec<&str> = stripped.split_whitespace().collect();
+                if toks.len() >= 4
+                    && toks[0].eq_ignore_ascii_case("executable")
+                    && let Some(m) = cur_model.as_mut()
+                {
+                    m.algorithmic_model.push(AmiExecutable {
+                        platform: toks[1].to_string(),
+                        shared_lib: toks[2].to_string(),
+                        param_file: toks[3].to_string(),
+                    });
+                }
+            }
             Section::Package => {
                 let toks: Vec<&str> = stripped.split_whitespace().collect();
                 if toks.len() >= 2

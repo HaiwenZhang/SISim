@@ -1,0 +1,17 @@
+[package]
+name = "sisim-ami-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Sole crate permitted `unsafe` FFI to isolate vendor C/C++ IBIS-AMI `.so`/`.dll` plugins
+# in a separate child process while keeping all simulation libraries `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+libc.workspace = true
+libloading.workspace = true
