@@ -213,7 +213,12 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
             let Some(rb) = stripped.find(']') else {
                 continue;
             };
-            let kw = stripped[1..rb].trim().to_ascii_lowercase();
+            let kw = stripped[1..rb]
+                .split(|c: char| c.is_whitespace() || c == '_')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
             let rest = stripped[rb + 1..].trim();
 
             // Flush any open V/T waveform before transitioning
@@ -294,6 +299,12 @@ pub fn parse_str(content: &str) -> Result<IbisFile, IbisError> {
                 }
                 "model spec" => {
                     section = Section::ModelSpec;
+                }
+                "c comp corner" => {
+                    if let Some(m) = cur_model.as_mut() {
+                        m.has_c_comp_corner = true;
+                    }
+                    section = Section::ModelHeader;
                 }
                 "add submodel" => {
                     section = Section::AddSubmodel;
@@ -669,5 +680,41 @@ fn parse_model_header_line(line: &str, m: &mut IbisModel) {
         "rref" => m.rref = parse_ibis_number(toks[1]),
         "cref" => m.cref = parse_ibis_number(toks[1]),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Corner;
+
+    #[test]
+    fn parse_underscore_clamp_keywords_and_c_comp_corner() {
+        let ibs = "\
+[IBIS Ver] 7.0
+[File Name] test_underscore.ibs
+[Model] DQ_ODT_60
+Model_type Input
+C_comp 0.30pF 0.25pF 0.35pF
+[Voltage Range] 0.5V 0.45V 0.55V
+[C Comp Corner]
+C_comp 0.31pF 0.34pF 0.26pF
+[GND_clamp]
+-0.5V -10mA -9mA -11mA
+0.0V 0.0mA 0.0mA 0.0mA
+0.5V 8.3mA 7.5mA 9.2mA
+[POWER_clamp]
+-0.5V 10mA 9mA 11mA
+0.0V 0.0mA 0.0mA 0.0mA
+[End]
+";
+        let file = parse_str(ibs).expect("should parse underscore IBIS keywords");
+        let m = file.find_model("DQ_ODT_60").expect("model should exist");
+        assert_eq!(m.gnd_clamp.points.len(), 3);
+        assert_eq!(m.power_clamp.points.len(), 2);
+        // [C Comp Corner] overwrites C_comp with corner-correlated (Typ, Min/Slow, Max/Fast)
+        assert!((m.total_c_comp(Corner::Typ) - 0.31e-12).abs() < 1e-16);
+        assert!((m.total_c_comp(Corner::Min) - 0.34e-12).abs() < 1e-16);
+        assert!((m.total_c_comp(Corner::Max) - 0.26e-12).abs() < 1e-16);
     }
 }

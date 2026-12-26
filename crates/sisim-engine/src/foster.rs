@@ -321,8 +321,9 @@ impl FosterBank {
             }
         };
 
-        if use_par && self.total_terms >= 16_384 {
-            self.instances.par_chunks_mut(256).for_each(|chunk| {
+        if use_par && self.total_terms >= 65_536 {
+            let chunk_sz = (self.instances.len() / 4).max(512);
+            self.instances.par_chunks_mut(chunk_sz).for_each(|chunk| {
                 for inst in chunk {
                     update_inst(inst);
                 }

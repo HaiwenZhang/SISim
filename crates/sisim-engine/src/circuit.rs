@@ -800,10 +800,7 @@ impl EngineCircuit {
             }
 
             // Instantiate C_comp (split rails if specified, otherwise total C_comp to GND clamp/pulldown ref)
-            let c_pu = model.c_comp_pullup.get(corner).unwrap_or(0.0);
-            let c_pd = model.c_comp_pulldown.get(corner).unwrap_or(0.0);
-            let c_pc = model.c_comp_power_clamp.get(corner).unwrap_or(0.0);
-            let c_gc = model.c_comp_gnd_clamp.get(corner).unwrap_or(0.0);
+            let (c_pu, c_pd, c_pc, c_gc) = model.split_c_comp(corner);
             let has_split = (c_pu + c_pd + c_pc + c_gc) > 0.0;
             if has_split {
                 let rails = [
@@ -1570,6 +1567,14 @@ impl EngineCircuit {
             }
         }
         dedup
+    }
+
+    /// Earliest pending dynamic breakpoint strictly after `after_t` (e.g. queued IBIS pre-driver edges).
+    pub fn next_dynamic_breakpoint(&self, after_t: f64) -> Option<f64> {
+        self.ibis
+            .iter()
+            .filter_map(|ib| ib.next_pending_event(after_t))
+            .fold(None, |acc, t| Some(acc.map_or(t, |cur: f64| cur.min(t))))
     }
 
     /// Evaluate all probe expressions against solution vector `sol`.

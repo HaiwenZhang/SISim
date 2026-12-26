@@ -117,6 +117,119 @@ impl SwitchTable {
         };
         (ku0 + a * (ku1 - ku0), kd0 + a * (kd1 - kd0))
     }
+
+    fn t_end(&self) -> f64 {
+        self.pts.last().map(|p| p.0).unwrap_or(0.0)
+    }
+
+    /// Shift the switching table left by `dly` and trim flat trailing tail at `active_end`.
+    /// Returns `(applied_dly, trimmed_table)`.
+    fn trim_window(&self, dly: f64, active_end: Option<f64>, rising: bool) -> (f64, SwitchTable) {
+        let raw_end = self.t_end();
+        if self.pts.len() < 2 || raw_end <= 1e-15 {
+            return (0.0, self.clone());
+        }
+        let applied_dly = if dly > 1e-15 && dly < raw_end - 1e-13 {
+            dly
+        } else {
+            0.0
+        };
+        let t_cut = active_end
+            .unwrap_or(raw_end)
+            .clamp(applied_dly + 2e-12, raw_end);
+        let (ku0, kd0) = self.eval(applied_dly);
+        let (ku_end, kd_end) = if rising { (1.0, 0.0) } else { (0.0, 1.0) };
+        let mut trimmed = Vec::with_capacity(self.pts.len());
+        trimmed.push((0.0, ku0, kd0));
+        for &(t, ku, kd) in &self.pts {
+            if t > applied_dly + 1e-15 && t < t_cut - 1e-15 {
+                trimmed.push((t - applied_dly, ku, kd));
+            }
+        }
+        trimmed.push((t_cut - applied_dly, ku_end, kd_end));
+        (applied_dly, SwitchTable { pts: trimmed })
+    }
+}
+
+/// Compute PrimeSim HSPICE default initial non-switching V-T lead-in delay (`rm_dly_rwf/fwf=default`):
+/// for each V-T waveform, find the first time where `|V(t) - V(0)| > 0.2% * |V(end) - V(0)|`,
+/// then select the minimum delay across all waveforms in `wfs`.
+fn compute_vt_initial_delay(wfs: &[sisim_ibis::VtWaveform], corner: sisim_ibis::Corner) -> f64 {
+    if wfs.is_empty() {
+        return 0.0;
+    }
+    let mut min_dly = f64::INFINITY;
+    let mut found = false;
+    for wf in wfs {
+        let pts = wf.corner_pairs(corner);
+        if pts.len() < 2 {
+            continue;
+        }
+        let v0 = pts[0].1;
+        let v_end = pts.last().unwrap().1;
+        let swing = (v_end - v0).abs();
+        if swing <= 1e-9 {
+            continue;
+        }
+        let thresh = 0.002 * swing;
+        let mut dly = 0.0_f64;
+        for i in 1..pts.len() {
+            let dv_cur = (pts[i].1 - v0).abs();
+            if dv_cur > thresh {
+                let dv_prev = (pts[i - 1].1 - v0).abs();
+                let dt = pts[i].0 - pts[i - 1].0;
+                let frac = if dv_cur > dv_prev && dt > 0.0 {
+                    ((thresh - dv_prev) / (dv_cur - dv_prev)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                dly = (pts[i - 1].0 + frac * dt).max(0.0);
+                break;
+            }
+        }
+        min_dly = min_dly.min(dly);
+        found = true;
+    }
+    if found && min_dly.is_finite() {
+        min_dly
+    } else {
+        0.0
+    }
+}
+
+/// Compute PrimeSim HSPICE default trailing V-T flat-tail cutoff (`rm_tail_rwf/fwf=default`):
+/// for each V-T waveform, find the last time where `|V(t) - V(end)| > 0.2% * |V(end) - V(0)|`,
+/// advance one sample to include settling, and select the maximum across all waveforms in `wfs`.
+fn compute_vt_active_end(
+    wfs: &[sisim_ibis::VtWaveform],
+    corner: sisim_ibis::Corner,
+) -> Option<f64> {
+    if wfs.is_empty() {
+        return None;
+    }
+    let mut max_settle = 0.0_f64;
+    let mut found = false;
+    for wf in wfs {
+        let pts = wf.corner_pairs(corner);
+        if pts.len() < 2 {
+            continue;
+        }
+        let v0 = pts[0].1;
+        let v_end = pts.last().unwrap().1;
+        let swing = (v_end - v0).abs();
+        if swing <= 1e-9 {
+            continue;
+        }
+        let thresh = 0.002 * swing;
+        let last_idx = pts.iter().rposition(|&(_, v)| (v - v_end).abs() > thresh);
+        let t_settle = match last_idx {
+            Some(i) => pts[(i + 1).min(pts.len() - 1)].0,
+            None => pts.last().unwrap().0,
+        };
+        max_settle = max_settle.max(t_settle);
+        found = true;
+    }
+    if found { Some(max_settle) } else { None }
 }
 
 fn interp_vt(pts: &[(f64, f64)], t: f64) -> (f64, f64) {
@@ -278,8 +391,8 @@ fn extract_switch_table(
                     let (ku, kd) = if det.abs() > 1e-10 {
                         let ku_raw = (rhs1 * ipd2 - rhs2 * ipd1) / det;
                         let kd_raw = (ipu1 * rhs2 - ipu2 * rhs1) / det;
-                        let ku_c = ku_raw.clamp(0.0, 1.0);
-                        let kd_c = kd_raw.clamp(0.0, 1.0);
+                        let ku_c = ku_raw.clamp(0.0, 4.0);
+                        let kd_c = kd_raw.clamp(0.0, 4.0);
                         prev_ku = ku_c;
                         prev_kd = kd_c;
                         (ku_c, kd_c)
@@ -370,21 +483,28 @@ pub struct IbisRuntime {
     submodels: Vec<RuntimeSubmodel>,
     rising_sw: SwitchTable,
     falling_sw: SwitchTable,
-    /// Dynamic switching trigger tracking (committed at accepted steps).
+    /// Pre-driver lead-in transport delays extracted from V-T tables (0.2% swing rule).
+    rising_dly: f64,
+    falling_dly: f64,
+    /// Dynamic switching trigger tracking + FIFO transport delay queue (committed at accepted steps).
     committed_t: f64,
     committed_vin: f64,
     committed_raw_high: bool,
-    committed_high: bool,
+    committed_in_high: bool,
+    committed_queue: Vec<(f64, bool)>,
+    committed_out_high: bool,
     committed_trig_time: f64,
     committed_in_transition: bool,
     committed_rising: bool,
     committed_ku_start: f64,
     committed_kd_start: f64,
-    /// Trial step switching state (computed during transient step, committed on accept).
+    /// Trial step switching state (recomputed freshly from committed state during trial step, committed on accept).
     trial_t: f64,
     trial_vin: f64,
     trial_raw_high: bool,
-    trial_high: bool,
+    trial_in_high: bool,
+    trial_queue: Vec<(f64, bool)>,
+    trial_out_high: bool,
     trial_trig_time: f64,
     trial_in_transition: bool,
     trial_rising: bool,
@@ -418,7 +538,7 @@ impl IbisRuntime {
             .collect();
         let c_comp = model.total_c_comp(corner);
 
-        let rising_sw = extract_switch_table(
+        let raw_rising_sw = extract_switch_table(
             true,
             model,
             corner,
@@ -433,7 +553,7 @@ impl IbisRuntime {
             v_gc_ref,
             c_comp,
         );
-        let falling_sw = extract_switch_table(
+        let raw_falling_sw = extract_switch_table(
             false,
             model,
             corner,
@@ -448,6 +568,12 @@ impl IbisRuntime {
             v_gc_ref,
             c_comp,
         );
+        let dly_r_est = compute_vt_initial_delay(&model.rising_waveforms, corner);
+        let dly_f_est = compute_vt_initial_delay(&model.falling_waveforms, corner);
+        let active_end_r = compute_vt_active_end(&model.rising_waveforms, corner);
+        let active_end_f = compute_vt_active_end(&model.falling_waveforms, corner);
+        let (rising_dly, rising_sw) = raw_rising_sw.trim_window(dly_r_est, active_end_r, true);
+        let (falling_dly, falling_sw) = raw_falling_sw.trim_window(dly_f_est, active_end_f, false);
 
         let need_sup = |opt: Option<NodeId>, vref: f64| -> Option<(NodeId, f64)> {
             if !dev.power_on {
@@ -525,10 +651,14 @@ impl IbisRuntime {
             submodels,
             rising_sw,
             falling_sw,
+            rising_dly,
+            falling_dly,
             committed_t: 0.0,
             committed_vin: 0.0,
             committed_raw_high: false,
-            committed_high: false,
+            committed_in_high: false,
+            committed_queue: Vec::new(),
+            committed_out_high: false,
             committed_trig_time: 0.0,
             committed_in_transition: false,
             committed_rising: false,
@@ -537,7 +667,9 @@ impl IbisRuntime {
             trial_t: 0.0,
             trial_vin: 0.0,
             trial_raw_high: false,
-            trial_high: false,
+            trial_in_high: false,
+            trial_queue: Vec::new(),
+            trial_out_high: false,
             trial_trig_time: 0.0,
             trial_in_transition: false,
             trial_rising: false,
@@ -591,17 +723,30 @@ impl IbisRuntime {
         kd_start: f64,
         t: f64,
     ) -> (f64, f64) {
-        let tau = (t - trig_time).max(0.0);
-        let (ku_tab, kd_tab) = if rising {
-            self.rising_sw.eval(tau)
+        let sw = if rising {
+            &self.rising_sw
         } else {
-            self.falling_sw.eval(tau)
+            &self.falling_sw
         };
-        if rising {
-            (ku_start + (1.0 - ku_start) * ku_tab, kd_start * kd_tab)
-        } else {
-            (ku_start * ku_tab, kd_start + (1.0 - kd_start) * kd_tab)
+        let tau = (t - trig_time).max(0.0);
+        let t_dur = sw.t_end();
+        if tau >= t_dur {
+            return if rising { (1.0, 0.0) } else { (0.0, 1.0) };
         }
+        let (ku_tab, kd_tab) = sw.eval(tau);
+        let (ku_tab0, kd_tab0) = sw
+            .pts
+            .first()
+            .map(|&(_, u, d)| (u, d))
+            .unwrap_or(if rising { (0.0, 1.0) } else { (1.0, 0.0) });
+        let decay = if t_dur > 1e-15 {
+            (1.0 - tau / t_dur).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ku = (ku_tab + (ku_start - ku_tab0) * decay).clamp(0.0, 4.0);
+        let kd = (kd_tab + (kd_start - kd_tab0) * decay).clamp(0.0, 4.0);
+        (ku, kd)
     }
 
     pub fn init_from_dc(&mut self, sol: &[f64]) {
@@ -612,7 +757,9 @@ impl IbisRuntime {
         self.committed_t = 0.0;
         self.committed_vin = vin;
         self.committed_raw_high = raw_high;
-        self.committed_high = high;
+        self.committed_in_high = high;
+        self.committed_queue.clear();
+        self.committed_out_high = high;
         self.committed_in_transition = false;
         self.committed_trig_time = 0.0;
         self.committed_rising = high;
@@ -622,12 +769,22 @@ impl IbisRuntime {
         self.trial_t = 0.0;
         self.trial_vin = vin;
         self.trial_raw_high = raw_high;
-        self.trial_high = high;
+        self.trial_in_high = high;
+        self.trial_queue.clear();
+        self.trial_out_high = high;
         self.trial_in_transition = false;
         self.trial_trig_time = 0.0;
         self.trial_rising = high;
         self.trial_ku_start = ku0;
         self.trial_kd_start = kd0;
+    }
+
+    /// Earliest pending pre-driver output-stage trigger event strictly after `after_t`.
+    pub fn next_pending_event(&self, after_t: f64) -> Option<f64> {
+        self.committed_queue
+            .iter()
+            .map(|&(te, _)| te)
+            .find(|&te| te > after_t)
     }
 
     /// Compute `(Ku, Kd)` at current Newton iterate `sol` and time `t` (`is_dc = true` at DCOP).
@@ -656,7 +813,9 @@ impl IbisRuntime {
 
         if !self.is_enabled(sol) {
             self.trial_raw_high = raw_high;
-            self.trial_high = high;
+            self.trial_in_high = high;
+            self.trial_queue.clear();
+            self.trial_out_high = high;
             self.trial_in_transition = false;
             self.trial_trig_time = t;
             self.trial_rising = high;
@@ -666,8 +825,20 @@ impl IbisRuntime {
             return (0.0, 0.0);
         }
 
-        // Detect logic edge relative to committed state with sub-step crossing interpolation
-        if high != self.committed_high {
+        // Start trial state cleanly from committed state (safe across NR iterations and rejected steps)
+        self.trial_raw_high = self.committed_raw_high;
+        self.trial_in_high = self.committed_in_high;
+        self.trial_queue.clear();
+        self.trial_queue.extend_from_slice(&self.committed_queue);
+        self.trial_out_high = self.committed_out_high;
+        self.trial_in_transition = self.committed_in_transition;
+        self.trial_rising = self.committed_rising;
+        self.trial_trig_time = self.committed_trig_time;
+        self.trial_ku_start = self.committed_ku_start;
+        self.trial_kd_start = self.committed_kd_start;
+
+        // 1. Detect logic edge at buffer input and enqueue delayed output-stage trigger in FIFO
+        if high != self.committed_in_high {
             let v_th = if raw_high { 0.8 } else { 0.2 };
             let dv = vin - self.committed_vin;
             let frac = if dv.abs() > 1e-18 {
@@ -676,44 +847,62 @@ impl IbisRuntime {
                 1.0
             };
             let t_cross = self.committed_t + frac * (t - self.committed_t);
-            let (ku_prev, kd_prev) = if self.committed_in_transition {
-                self.eval_transition_ku_kd(
-                    self.committed_rising,
-                    self.committed_trig_time,
-                    self.committed_ku_start,
-                    self.committed_kd_start,
-                    t_cross,
-                )
-            } else if self.committed_high {
-                (1.0, 0.0)
+            let dly = if high {
+                self.rising_dly
             } else {
-                (0.0, 1.0)
+                self.falling_dly
             };
-
+            let mut t_eff = t_cross + dly;
+            if let Some(&(last_teff, _)) = self.trial_queue.last()
+                && t_eff <= last_teff
+            {
+                t_eff = last_teff + 1e-13;
+            }
             self.trial_raw_high = raw_high;
-            self.trial_high = high;
-            self.trial_in_transition = true;
-            self.trial_rising = high;
-            self.trial_trig_time = t_cross;
-            self.trial_ku_start = ku_prev;
-            self.trial_kd_start = kd_prev;
-        } else {
-            self.trial_raw_high = self.committed_raw_high;
-            self.trial_high = self.committed_high;
-            self.trial_in_transition = self.committed_in_transition;
-            self.trial_rising = self.committed_rising;
-            self.trial_trig_time = self.committed_trig_time;
-            self.trial_ku_start = self.committed_ku_start;
-            self.trial_kd_start = self.committed_kd_start;
+            self.trial_in_high = high;
+            self.trial_queue.push((t_eff, high));
+        }
+
+        // 2. Fire any scheduled output-stage events with `t_eff <= t` in FIFO order
+        let mut drain_cnt = 0usize;
+        for &(t_eff, target_high) in &self.trial_queue {
+            if t_eff > t {
+                break;
+            }
+            drain_cnt += 1;
+            if target_high != self.trial_out_high {
+                let (ku_prev, kd_prev) = if self.trial_in_transition {
+                    self.eval_transition_ku_kd(
+                        self.trial_rising,
+                        self.trial_trig_time,
+                        self.trial_ku_start,
+                        self.trial_kd_start,
+                        t_eff,
+                    )
+                } else if self.trial_out_high {
+                    (1.0, 0.0)
+                } else {
+                    (0.0, 1.0)
+                };
+                self.trial_out_high = target_high;
+                self.trial_in_transition = true;
+                self.trial_rising = target_high;
+                self.trial_trig_time = t_eff;
+                self.trial_ku_start = ku_prev;
+                self.trial_kd_start = kd_prev;
+            }
+        }
+        if drain_cnt > 0 {
+            self.trial_queue.drain(0..drain_cnt);
         }
 
         if !self.trial_in_transition {
-            let ku = if self.trial_high && self.has_pullup {
+            let ku = if self.trial_out_high && self.has_pullup {
                 1.0
             } else {
                 0.0
             };
-            let kd = if !self.trial_high && self.has_pulldown {
+            let kd = if !self.trial_out_high && self.has_pulldown {
                 1.0
             } else {
                 0.0
@@ -728,6 +917,14 @@ impl IbisRuntime {
             self.trial_kd_start,
             t,
         );
+        let sw_dur = if self.trial_rising {
+            self.rising_sw.t_end()
+        } else {
+            self.falling_sw.t_end()
+        };
+        if t - self.trial_trig_time >= sw_dur {
+            self.trial_in_transition = false;
+        }
         let ku = if self.has_pullup { ku_raw } else { 0.0 };
         let kd = if self.has_pulldown { kd_raw } else { 0.0 };
         (ku, kd)
@@ -737,7 +934,10 @@ impl IbisRuntime {
         self.committed_t = self.trial_t;
         self.committed_vin = self.trial_vin;
         self.committed_raw_high = self.trial_raw_high;
-        self.committed_high = self.trial_high;
+        self.committed_in_high = self.trial_in_high;
+        self.committed_queue.clear();
+        self.committed_queue.extend_from_slice(&self.trial_queue);
+        self.committed_out_high = self.trial_out_high;
         self.committed_trig_time = self.trial_trig_time;
         self.committed_in_transition = self.trial_in_transition;
         self.committed_rising = self.trial_rising;
@@ -954,5 +1154,113 @@ impl IbisRuntime {
             tb.add(idx, idx, 1.0);
             rhs[idx] += v_dig;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sisim_ibis::{Corner, CornerTriple, VtPoint, VtWaveform};
+
+    fn make_wf(r_fixture: f64, v_fixture: f64, pts: &[(f64, f64)]) -> VtWaveform {
+        VtWaveform {
+            r_fixture,
+            v_fixture: CornerTriple {
+                typ: Some(v_fixture),
+                min: Some(v_fixture),
+                max: Some(v_fixture),
+            },
+            points: pts
+                .iter()
+                .map(|&(t, v)| VtPoint {
+                    time: t,
+                    voltage: CornerTriple {
+                        typ: Some(v),
+                        min: Some(v),
+                        max: Some(v),
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vt_delay_active_end_and_high_c_comp_ku_unclipped() {
+        // Synthetic fast rising driver with 1.0 ns dead-time, 25 ps active edge, and 8.9 ns flat tail
+        let mut pts_gnd = Vec::new();
+        let mut pts_vdd = Vec::new();
+        for k in 0..=10 {
+            let t = k as f64 * 0.1e-9;
+            pts_gnd.push((t, 0.0));
+            pts_vdd.push((t, 0.50));
+        }
+        for k in 1..=25 {
+            let t = 1.0e-9 + k as f64 * 1.0e-12;
+            let s = k as f64 / 25.0;
+            pts_gnd.push((t, 0.50 * s));
+            pts_vdd.push((t, 0.50 + 0.50 * s));
+        }
+        for k in 1..=10 {
+            let t = 1.025e-9 + k as f64 * 0.9e-9;
+            pts_gnd.push((t, 0.50));
+            pts_vdd.push((t, 1.00));
+        }
+        let wf1 = make_wf(50.0, 0.0, &pts_gnd);
+        let wf2 = make_wf(50.0, 1.0, &pts_vdd);
+        let wfs = vec![wf1.clone(), wf2.clone()];
+
+        let dly = compute_vt_initial_delay(&wfs, Corner::Typ);
+        assert!(
+            (dly - 1.0e-9).abs() < 2e-12,
+            "expected ~1.0 ns initial delay, got {dly}"
+        );
+
+        let active_end = compute_vt_active_end(&wfs, Corner::Typ).expect("active end");
+        assert!(
+            (1.024e-9..=1.06e-9).contains(&active_end),
+            "expected active end near 1.025 ns, got {active_end}"
+        );
+
+        // Linear 50 Ohm pullup / pulldown on 1.0 V rail with large C_comp = 1.6 pF
+        let mut model = IbisModel::new("fast_high_ccomp".into(), 1);
+        model.rising_waveforms = wfs;
+        let pullup = PwlIv::new(vec![(-1.0, 0.02), (0.0, 0.0), (1.0, -0.02)], false);
+        let pulldown = PwlIv::new(vec![(-1.0, -0.02), (0.0, 0.0), (1.0, 0.02)], true);
+        let empty = PwlIv::default();
+
+        let raw_sw = extract_switch_table(
+            true,
+            &model,
+            Corner::Typ,
+            &pullup,
+            &pulldown,
+            &empty,
+            &empty,
+            &[],
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            1.6e-12,
+        );
+        let max_ku = raw_sw
+            .pts
+            .iter()
+            .map(|&(_, ku, _)| ku)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_ku > 1.2 && max_ku <= 4.0,
+            "expected high-C_comp fast edge to require Ku > 1.2 (unclipped up to 4.0), got {max_ku}"
+        );
+
+        let (applied_dly, trimmed) = raw_sw.trim_window(dly, Some(active_end), true);
+        assert!((applied_dly - dly).abs() < 1e-15);
+        assert!(
+            trimmed.t_end() < 0.1e-9,
+            "expected flat tail trimmed to < 100 ps, got {}",
+            trimmed.t_end()
+        );
+        assert_eq!(trimmed.eval(trimmed.t_end()), (1.0, 0.0));
     }
 }

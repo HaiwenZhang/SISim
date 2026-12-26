@@ -8,6 +8,8 @@ pub enum Corner {
     Typ,
     Min,
     Max,
+    Fast,
+    Slow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -27,8 +29,18 @@ impl CornerTriple {
     pub fn get(self, corner: Corner) -> Option<f64> {
         match corner {
             Corner::Typ => self.typ.or(self.min).or(self.max),
-            Corner::Min => self.min.or(self.typ).or(self.max),
-            Corner::Max => self.max.or(self.typ).or(self.min),
+            Corner::Min | Corner::Slow => self.min.or(self.typ).or(self.max),
+            Corner::Max | Corner::Fast => self.max.or(self.typ).or(self.min),
+        }
+    }
+
+    /// HSPICE Table 3 inverted fast/slow mapping (`Fast -> min`, `Slow -> max`), used for
+    /// `C_comp` (when `[C Comp Corner]` is absent), `Pulldown_Ref`, and `GND_Clamp_Ref`.
+    pub fn get_inv(self, corner: Corner) -> Option<f64> {
+        match corner {
+            Corner::Fast => self.min.or(self.typ).or(self.max),
+            Corner::Slow => self.max.or(self.typ).or(self.min),
+            _ => self.get(corner),
         }
     }
 }
@@ -332,6 +344,9 @@ pub struct IbisModel {
     pub c_comp_pulldown: CornerTriple,
     pub c_comp_power_clamp: CornerTriple,
     pub c_comp_gnd_clamp: CornerTriple,
+    /// True when `[C Comp Corner]` (IBIS v6.0+ BIRD 133) explicitly orders C_comp columns as
+    /// `(Typ, Slow/Min-corner, Fast/Max-corner)` rather than numeric `(Typ, Min, Max)`.
+    pub has_c_comp_corner: bool,
     pub voltage_range: CornerTriple,
     pub pullup_ref: CornerTriple,
     pub pulldown_ref: CornerTriple,
@@ -367,6 +382,7 @@ impl IbisModel {
             c_comp_pulldown: CornerTriple::EMPTY,
             c_comp_power_clamp: CornerTriple::EMPTY,
             c_comp_gnd_clamp: CornerTriple::EMPTY,
+            has_c_comp_corner: false,
             voltage_range: CornerTriple::EMPTY,
             pullup_ref: CornerTriple::EMPTY,
             pulldown_ref: CornerTriple::EMPTY,
@@ -393,7 +409,7 @@ impl IbisModel {
     }
 
     pub fn effective_pulldown_ref(&self, corner: Corner) -> f64 {
-        self.pulldown_ref.get(corner).unwrap_or(0.0)
+        self.pulldown_ref.get_inv(corner).unwrap_or(0.0)
     }
 
     pub fn effective_power_clamp_ref(&self, corner: Corner) -> f64 {
@@ -406,22 +422,41 @@ impl IbisModel {
 
     pub fn effective_gnd_clamp_ref(&self, corner: Corner) -> f64 {
         self.gnd_clamp_ref
-            .get(corner)
-            .or_else(|| self.pulldown_ref.get(corner))
+            .get_inv(corner)
+            .or_else(|| self.pulldown_ref.get_inv(corner))
             .unwrap_or(0.0)
+    }
+
+    #[inline]
+    fn eval_c_comp(&self, triple: CornerTriple, corner: Corner) -> f64 {
+        if self.has_c_comp_corner {
+            triple.get(corner).unwrap_or(0.0)
+        } else {
+            triple.get_inv(corner).unwrap_or(0.0)
+        }
+    }
+
+    /// Split die capacitances `(c_pu, c_pd, c_pc, c_gc)` for the selected corner, respecting
+    /// IBIS `[C Comp Corner]` ordering when present and HSPICE Table 3 (`Fast -> min`, `Slow -> max`)
+    /// otherwise.
+    pub fn split_c_comp(&self, corner: Corner) -> (f64, f64, f64, f64) {
+        (
+            self.eval_c_comp(self.c_comp_pullup, corner),
+            self.eval_c_comp(self.c_comp_pulldown, corner),
+            self.eval_c_comp(self.c_comp_power_clamp, corner),
+            self.eval_c_comp(self.c_comp_gnd_clamp, corner),
+        )
     }
 
     /// Total die capacitance: per IBIS Spec Section 6a, split `C_comp_*` rails override `C_comp`
     /// when present (matching `circuit.rs` die capacitor instantiation); otherwise use `C_comp`.
     pub fn total_c_comp(&self, corner: Corner) -> f64 {
-        let split_sum = self.c_comp_pullup.get(corner).unwrap_or(0.0)
-            + self.c_comp_pulldown.get(corner).unwrap_or(0.0)
-            + self.c_comp_power_clamp.get(corner).unwrap_or(0.0)
-            + self.c_comp_gnd_clamp.get(corner).unwrap_or(0.0);
+        let (c_pu, c_pd, c_pc, c_gc) = self.split_c_comp(corner);
+        let split_sum = c_pu + c_pd + c_pc + c_gc;
         if split_sum > 0.0 {
             split_sum
         } else {
-            self.c_comp.get(corner).unwrap_or(0.0)
+            self.eval_c_comp(self.c_comp, corner)
         }
     }
 }

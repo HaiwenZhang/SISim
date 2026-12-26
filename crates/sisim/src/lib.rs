@@ -401,10 +401,10 @@ mod tests {
              Rload out 0 rload\n\
              C1 out 0 2p\n",
         );
-        // Add 128 Foster VCCS devices (each with 140 poles => 17920 terms >= 16384 parallel threshold)
-        for i in 0..128 {
+        // Add 256 Foster VCCS devices (each with 260 poles => 66560 terms >= 65536 parallel threshold)
+        for i in 0..256 {
             deck.push_str(&format!("Gf{i} out 0 FOSTER in 0 1e-5 0"));
-            for p in 1..=140 {
+            for p in 1..=260 {
                 let pre = -(p as f64) * 5e8 - (i as f64) * 1e7;
                 let pim = (p as f64) * 2e9;
                 let rre = 1e4 / (p as f64);
@@ -414,7 +414,7 @@ mod tests {
             deck.push('\n');
         }
         deck.push_str(
-            ".tran 20p 2n\n\
+            ".tran 50p 250p\n\
              .probe v(in) v(out)\n\
              .alter\n\
              .param rload=75\n\

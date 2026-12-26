@@ -770,16 +770,25 @@ fn expand_element(
     let dev_name = qualify_name(hier, &card.name);
 
     match &card.kind {
-        ElementKind::Resistor { n1, n2, value, .. } => {
+        ElementKind::Resistor {
+            n1,
+            n2,
+            value,
+            params,
+        } => {
             let n1 = map_node(n1, hier, port_map, ctx);
             let n2 = map_node(n2, hier, port_map, ctx);
+            let mult = find_kv(params, "m")
+                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                .filter(|&m| m > 0.0)
+                .unwrap_or(1.0);
             if let Some(r) = scope.eval_str(value, &dev_origin, ctx.diags) {
                 ctx.devices.push(Device {
                     name: dev_name,
                     kind: DeviceKind::Resistor {
                         n1,
                         n2,
-                        resistance: r,
+                        resistance: r / mult,
                     },
                     origin: dev_origin,
                 });
@@ -794,13 +803,17 @@ fn expand_element(
             let n1 = map_node(n1, hier, port_map, ctx);
             let n2 = map_node(n2, hier, port_map, ctx);
             let ic = find_kv(params, "ic").and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags));
+            let mult = find_kv(params, "m")
+                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                .filter(|&m| m > 0.0)
+                .unwrap_or(1.0);
             if let Some(c) = scope.eval_str(value, &dev_origin, ctx.diags) {
                 ctx.devices.push(Device {
                     name: dev_name,
                     kind: DeviceKind::Capacitor {
                         n1,
                         n2,
-                        capacitance: c,
+                        capacitance: c * mult,
                         ic,
                     },
                     origin: dev_origin,
@@ -816,13 +829,17 @@ fn expand_element(
             let n1 = map_node(n1, hier, port_map, ctx);
             let n2 = map_node(n2, hier, port_map, ctx);
             let ic = find_kv(params, "ic").and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags));
+            let mult = find_kv(params, "m")
+                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                .filter(|&m| m > 0.0)
+                .unwrap_or(1.0);
             if let Some(l) = scope.eval_str(value, &dev_origin, ctx.diags) {
                 ctx.devices.push(Device {
                     name: dev_name,
                     kind: DeviceKind::Inductor {
                         n1,
                         n2,
-                        inductance: l,
+                        inductance: l / mult,
                         ic,
                     },
                     origin: dev_origin,
@@ -1469,8 +1486,10 @@ fn elaborate_ibis(
         .to_ascii_lowercase()
         .as_str()
     {
-        "min" | "slow" => Corner::Min,
-        "max" | "fast" => Corner::Max,
+        "min" | "-1" => Corner::Min,
+        "max" | "1" => Corner::Max,
+        "slow" | "-2" => Corner::Slow,
+        "fast" | "2" => Corner::Fast,
         _ => Corner::Typ,
     };
 

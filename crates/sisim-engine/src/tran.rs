@@ -199,7 +199,12 @@ pub fn run_tran(
         while bp_idx < breakpoints.len() && breakpoints[bp_idx] <= t + eps_t {
             bp_idx += 1;
         }
-        let next_bp = breakpoints.get(bp_idx).copied().unwrap_or(tran.tstop);
+        let mut next_bp = breakpoints.get(bp_idx).copied().unwrap_or(tran.tstop);
+        if let Some(dyn_bp) = circuit.next_dynamic_breakpoint(t + eps_t)
+            && dyn_bp < next_bp
+        {
+            next_bp = dyn_bp;
+        }
 
         // Clamp step to hit `next_bp` cleanly (avoid tiny sliver step right before breakpoint)
         let mut h = dt.min(dt_max);

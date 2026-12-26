@@ -571,7 +571,20 @@ fn parse_element(
     let kind = match first {
         'R' | 'C' | 'L' => {
             let (pos, params) = split_pos_and_kv(args);
-            if pos.len() < 3 {
+            let kw_value = if pos.len() < 3 {
+                let target_keys: &[&str] = match first {
+                    'R' => &["r", "resistance"],
+                    'C' => &["c", "cap", "capacitance"],
+                    _ => &["l", "ind", "inductance"],
+                };
+                params
+                    .iter()
+                    .find(|(k, _)| target_keys.iter().any(|tk| k.eq_ignore_ascii_case(tk)))
+                    .map(|(_, v)| v.clone())
+            } else {
+                None
+            };
+            if pos.len() < 2 || (pos.len() < 3 && kw_value.is_none()) {
                 diags.push(Diagnostic::error(
                     E_ELEMENT_NODES,
                     format!("element '{name}' requires 2 nodes and a value"),
@@ -581,7 +594,7 @@ fn parse_element(
             }
             let n1 = pos[0].as_str().to_string();
             let n2 = pos[1].as_str().to_string();
-            let value = pos[2].raw_value();
+            let value = kw_value.unwrap_or_else(|| pos[2].raw_value());
             match first {
                 'R' => ElementKind::Resistor {
                     n1,
@@ -604,8 +617,18 @@ fn parse_element(
             }
         }
         'K' => {
-            let (pos, _) = split_pos_and_kv(args);
-            if pos.len() < 3 {
+            let (pos, params) = split_pos_and_kv(args);
+            let kw_k = if pos.len() < 3 {
+                params
+                    .iter()
+                    .find(|(k, _)| {
+                        k.eq_ignore_ascii_case("k") || k.eq_ignore_ascii_case("coupling")
+                    })
+                    .map(|(_, v)| v.clone())
+            } else {
+                None
+            };
+            if pos.len() < 2 || (pos.len() < 3 && kw_k.is_none()) {
                 diags.push(Diagnostic::error(
                     E_ELEMENT_NODES,
                     format!("mutual inductor '{name}' requires L1, L2, and coupling k"),
@@ -616,7 +639,7 @@ fn parse_element(
             ElementKind::Mutual {
                 l1: pos[0].as_str().to_string(),
                 l2: pos[1].as_str().to_string(),
-                k: pos[2].raw_value(),
+                k: kw_k.unwrap_or_else(|| pos[2].raw_value()),
             }
         }
         'V' | 'I' => {
@@ -1295,6 +1318,52 @@ GFOSTER_1_1 0 n2 FOSTER ni1 0 -2.4e-3 0.0
                 kind: ElementKind::FosterVccs { pairs, .. },
                 ..
             }) if pairs.len() == 2
+        )));
+    }
+
+    #[test]
+    fn parse_passive_explicit_keyword_values() {
+        let deck_txt = "\
+Passive keyword value syntax
+.PARAM cint=230f
+R1 a b R=50 M=2
+C1 a 0 C=cint
+L1 b c L='1.5n'
+L2 c 0 2n
+K1 L1 L2 K=0.25
+.OP
+.END
+";
+        let mut sm = SourceMap::new();
+        let (deck, diags) = parse_str("kw_passives.sp", deck_txt, &mut sm);
+        assert!(diags.is_empty(), "diags: {diags:?}");
+        assert!(deck.stmts.iter().any(|s| matches!(
+            &s.kind,
+            StmtKind::Element(ElementCard {
+                kind: ElementKind::Resistor { value, .. },
+                ..
+            }) if value == "50"
+        )));
+        assert!(deck.stmts.iter().any(|s| matches!(
+            &s.kind,
+            StmtKind::Element(ElementCard {
+                kind: ElementKind::Capacitor { value, .. },
+                ..
+            }) if value == "cint"
+        )));
+        assert!(deck.stmts.iter().any(|s| matches!(
+            &s.kind,
+            StmtKind::Element(ElementCard {
+                kind: ElementKind::Inductor { value, .. },
+                ..
+            }) if value == "'1.5n'"
+        )));
+        assert!(deck.stmts.iter().any(|s| matches!(
+            &s.kind,
+            StmtKind::Element(ElementCard {
+                kind: ElementKind::Mutual { k, .. },
+                ..
+            }) if k == "0.25"
         )));
     }
 }
