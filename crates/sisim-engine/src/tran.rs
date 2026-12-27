@@ -102,6 +102,10 @@ fn solve_tran_step(
                 damp = damp.min(0.5 / dv);
             }
         }
+        for device in &circuit.basic {
+            converged = converged && device.converged(sol_guess, &next_sol, reltol, abstol);
+            damp = damp.min(device.damping(sol_guess, &next_sol));
+        }
         if damp < 1.0 {
             for i in 0..n {
                 sol_guess[i] += damp * (next_sol[i] - sol_guess[i]);
@@ -141,6 +145,20 @@ pub fn run_tran(
                 s[nid.index() - 1] = val;
             }
         }
+        for l in &circuit.inductors {
+            if let Some(ic) = l.ic {
+                s[l.br] = ic;
+            }
+        }
+        for c in &circuit.capacitors {
+            if let Some(ic) = c.ic {
+                if !c.n1.is_ground() {
+                    s[c.n1.index() - 1] = ic + EngineCircuit::node_v(&s, c.n2);
+                } else if !c.n2.is_ground() {
+                    s[c.n2.index() - 1] = -ic;
+                }
+            }
+        }
         s
     } else {
         let op = solve_op(circuit, solver, &job.options, true, &job.analysis_origin)?;
@@ -164,9 +182,9 @@ pub fn run_tran(
     })?;
 
     let mut probe_buf = vec![0.0_f64; job.probes.len()];
-    if tran.tstart <= 0.0 {
-        circuit.eval_probes(&job.probes, &sol, &mut probe_buf);
-        if let Err(e) = sink.push(0.0, &probe_buf) {
+    if tran.tstart <= tran.simstart {
+        circuit.eval_probes(tran.simstart, &job.probes, &sol, &mut probe_buf);
+        if let Err(e) = sink.push(tran.simstart, &probe_buf) {
             let _ = sink.finish(RunStatus::Failed);
             return Err(vec![Diagnostic::error(
                 E_IO_ERROR,
@@ -178,14 +196,26 @@ pub fn run_tran(
     }
 
     // 3. Time-stepping configuration & breakpoints
-    let dt_max = tran.effective_tmax().max(1e-18);
-    let dt_min = (tran.tstop * 1e-12).clamp(1e-18, (dt_max * 1e-6).max(1e-18));
+    let max_step = |t: f64| {
+        tran.segments
+            .iter()
+            .find(|(end, _)| *end > t)
+            .map_or(tran.tstep, |(_, step)| *step)
+            .min(tran.tmax.unwrap_or(f64::INFINITY))
+            .max(1e-18)
+    };
+    let dt_max = max_step(tran.simstart);
+    let smallest = tran.segments.iter().map(|s| s.1).fold(dt_max, f64::min);
+    let dt_min = (tran.tstop * 1e-12).clamp(1e-18, (smallest * 1e-6).max(1e-18));
     let mut dt = (dt_max * 0.25).clamp(dt_min, dt_max);
 
-    let breakpoints = circuit.collect_breakpoints(0.0, tran.tstop);
+    let mut breakpoints = circuit.collect_breakpoints(tran.simstart, tran.tstop);
+    breakpoints.extend(tran.segments.iter().map(|(end, _)| *end));
+    breakpoints.push(tran.tstart);
+    breakpoints.sort_by(f64::total_cmp);
     let mut bp_idx = 0usize;
 
-    let mut t = 0.0_f64;
+    let mut t = tran.simstart;
     let mut h_prev = 0.0_f64;
     let mut use_be_next = true; // Step 1 (and any High-Z topology switch) uses Backward Euler
     let mut last_linear_method: Option<StepMethod> = None;
@@ -195,6 +225,7 @@ pub fn run_tran(
     let mut consecutive_rejects = 0usize;
 
     while t < tran.tstop - eps_t {
+        let dt_max = max_step(t + eps_t);
         // Advance breakpoint index past current time `t`
         while bp_idx < breakpoints.len() && breakpoints[bp_idx] <= t + eps_t {
             bp_idx += 1;
@@ -270,6 +301,20 @@ pub fn run_tran(
         match step_res {
             Ok(iters) => {
                 stats.nr_iterations += iters;
+                if let Some(f) = circuit
+                    .basic
+                    .iter()
+                    .filter_map(|d| d.crossing(&sol, &sol_trial))
+                    .reduce(f64::min)
+                    && h * f > dt_min
+                    && consecutive_rejects < 8
+                    && h * f + eps_t < h
+                {
+                    dt = h * f + eps_t;
+                    stats.rejected_steps += 1;
+                    consecutive_rejects += 1;
+                    continue;
+                }
                 if !circuit.has_nonlinear {
                     last_linear_method = Some(method);
                 }
@@ -306,7 +351,7 @@ pub fn run_tran(
                 use_be_next = hz_switched;
 
                 if t >= tran.tstart - eps_t {
-                    circuit.eval_probes(&job.probes, &sol, &mut probe_buf);
+                    circuit.eval_probes(t, &job.probes, &sol, &mut probe_buf);
                     if let Err(e) = sink.push(t, &probe_buf) {
                         let _ = sink.finish(RunStatus::Failed);
                         return Err(vec![Diagnostic::error(

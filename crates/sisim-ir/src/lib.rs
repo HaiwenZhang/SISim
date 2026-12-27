@@ -4,18 +4,20 @@
 pub mod analysis;
 pub mod backend;
 pub mod device;
+pub mod formula;
+pub use formula::{Formula, Input};
 pub mod job;
 pub mod node;
 pub mod waveform;
 
 pub use analysis::{
-    AcAnalysis, AcSweepKind, Analysis, IntegrationMethod, LinConfig, Options, StatEyeConfig,
-    TranAnalysis,
+    AcAnalysis, AcSweepKind, Analysis, DcAnalysis, IntegrationMethod, LinConfig, Options,
+    StatEyeConfig, TranAnalysis,
 };
 pub use backend::{Backend, ExtraOutput, RunStats};
 pub use device::{
-    Device, DeviceKind, FosterTerm, IbisBufferDev, IbisBufferKind, IbisTerminals, PortDev,
-    RlgcLineDev, RlgcTablePoint, SParamDelayMode, SParamDev,
+    BasicModel, Device, DeviceKind, FosterTerm, IbisBufferDev, IbisBufferKind, IbisTerminals,
+    NonlinearDevice, PortDev, RlgcLineDev, RlgcTablePoint, SParamDelayMode, SParamDev,
 };
 pub use job::{
     AcPart, Circuit, MeasureDomain, MeasureOp, MeasureSpec, PrintSpec, ProbeExpr, ProbeSpec,

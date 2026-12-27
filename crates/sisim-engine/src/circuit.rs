@@ -177,12 +177,27 @@ pub struct RlgcShuntGroup {
     pub i_n: Vec<f64>,
 }
 
+/// Elements whose currents are computed without an MNA branch variable.
+#[derive(Clone, Copy)]
+pub(crate) enum CurrentIndex {
+    Nonlinear(usize),
+    Resistor(usize),
+    Capacitor(usize),
+    Source(usize),
+    Vccs(usize),
+    Cccs(usize),
+}
+
 /// Complete compiled MNA circuit representation ready for DCOP and Transient solvers.
 pub struct EngineCircuit {
+    pub(crate) behavior: Vec<crate::behavior::Source>,
+    pub bias_time: f64,
+    pub(crate) basic: Vec<crate::basic::Runtime>,
     pub num_nodes: usize,
     pub num_vars: usize,
     pub var_names: Vec<String>,
     pub branch_by_name: HashMap<String, usize>,
+    pub(crate) current_index: HashMap<String, CurrentIndex>,
     pub resistors: Vec<ResistorElem>,
     pub capacitors: Vec<CapacitorElem>,
     pub inductors: Vec<InductorElem>,
@@ -329,7 +344,7 @@ impl EngineCircuit {
         let mut isources = Vec::new();
         let mut vcvss = Vec::new();
         let mut vccss = Vec::new();
-        let mut pending_cccs: Vec<(NodeId, NodeId, String, f64)> = Vec::new();
+        let mut pending_cccs: Vec<(String, NodeId, NodeId, String, f64)> = Vec::new();
         let mut pending_ccvs: Vec<(NodeId, NodeId, String, f64, usize)> = Vec::new();
         let mut foster = FosterBank::new();
         let mut ideal_tlines = Vec::new();
@@ -342,6 +357,9 @@ impl EngineCircuit {
             usize,
         );
         let mut w_sp_plans: Vec<WSpPlan<'_>> = Vec::new();
+        let mut basic = Vec::new();
+        let mut behavior = Vec::new();
+        let mut current_index = HashMap::new();
         let mut branch_by_name: HashMap<String, usize> = HashMap::new();
         let mut warnings = Vec::new();
         let mut errors = Vec::new();
@@ -350,12 +368,39 @@ impl EngineCircuit {
         // Pass 2: Compile standard devices
         for dev in &job.circuit.devices {
             match &dev.kind {
+                DeviceKind::Behavioral {
+                    pos,
+                    neg,
+                    voltage,
+                    formula,
+                } => {
+                    let branch = alloc_branch(format!("i({})", dev.name));
+                    branch_by_name.insert(dev.name.clone(), branch);
+                    behavior.push(crate::behavior::Source {
+                        pos: *pos,
+                        neg: *neg,
+                        voltage: *voltage,
+                        branch,
+                        formula: formula.clone(),
+                    });
+                }
+                DeviceKind::Nonlinear(device) => {
+                    current_index.insert(
+                        dev.name.to_ascii_lowercase(),
+                        CurrentIndex::Nonlinear(basic.len()),
+                    );
+                    basic.push(crate::basic::Runtime::new(*device, job.options.gmin));
+                }
                 DeviceKind::Resistor { n1, n2, resistance } => {
                     let r = if resistance.abs() < 1e-12 {
                         1e-12_f64.copysign(*resistance)
                     } else {
                         *resistance
                     };
+                    current_index.insert(
+                        dev.name.to_ascii_lowercase(),
+                        CurrentIndex::Resistor(resistors.len()),
+                    );
                     resistors.push(ResistorElem {
                         n1: *n1,
                         n2: *n2,
@@ -368,6 +413,10 @@ impl EngineCircuit {
                     capacitance,
                     ic,
                 } => {
+                    current_index.insert(
+                        dev.name.to_ascii_lowercase(),
+                        CurrentIndex::Capacitor(capacitors.len()),
+                    );
                     capacitors.push(CapacitorElem {
                         n1: *n1,
                         n2: *n2,
@@ -446,6 +495,10 @@ impl EngineCircuit {
                     waveform,
                     ..
                 } => {
+                    current_index.insert(
+                        dev.name.to_ascii_lowercase(),
+                        CurrentIndex::Source(isources.len()),
+                    );
                     isources.push(ISourceElem {
                         n_pos: *n_pos,
                         n_neg: *n_neg,
@@ -478,6 +531,10 @@ impl EngineCircuit {
                     nc_neg,
                     gm,
                 } => {
+                    current_index.insert(
+                        dev.name.to_ascii_lowercase(),
+                        CurrentIndex::Vccs(vccss.len()),
+                    );
                     vccss.push(VccsElem {
                         n_pos: *n_pos,
                         n_neg: *n_neg,
@@ -503,7 +560,13 @@ impl EngineCircuit {
                     vsource_name,
                     gain,
                 } => {
-                    pending_cccs.push((*n_pos, *n_neg, vsource_name.to_ascii_lowercase(), *gain));
+                    pending_cccs.push((
+                        dev.name.to_ascii_lowercase(),
+                        *n_pos,
+                        *n_neg,
+                        vsource_name.to_ascii_lowercase(),
+                        *gain,
+                    ));
                 }
                 DeviceKind::Ccvs {
                     n_pos,
@@ -722,6 +785,21 @@ impl EngineCircuit {
             }
         }
 
+        for source in &behavior {
+            for input in &source.formula.inputs {
+                if let sisim_ir::Input::Current(name) = input
+                    && !branch_by_name.contains_key(name)
+                {
+                    errors.push(Diagnostic::error(
+                        sisim_source::code::E_UNDEF_ELEMENT,
+                        format!(
+                            "behavioral current control {name} requires a voltage-sensing branch"
+                        ),
+                        job.analysis_origin.clone(),
+                    ));
+                }
+            }
+        }
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -737,8 +815,9 @@ impl EngineCircuit {
 
         // Resolve CCCS / CCVS controlling branches
         let mut cccss = Vec::new();
-        for (np, nn, vname, gain) in pending_cccs {
+        for (name, np, nn, vname, gain) in pending_cccs {
             if let Some(&ctrl_br) = branch_by_name.get(&vname) {
+                current_index.insert(name, CurrentIndex::Cccs(cccss.len()));
                 cccss.push(CccsElem {
                     n_pos: np,
                     n_neg: nn,
@@ -966,7 +1045,7 @@ impl EngineCircuit {
         };
 
         let num_vars = var_names.len();
-        let has_nonlinear = !ibis.is_empty();
+        let has_nonlinear = !behavior.is_empty() || !ibis.is_empty() || !basic.is_empty();
         let tran_tb = TripletBuilder::with_capacity(num_vars, num_vars * 8);
 
         Ok(Self {
@@ -974,6 +1053,7 @@ impl EngineCircuit {
             num_vars,
             var_names,
             branch_by_name,
+            current_index,
             resistors,
             capacitors,
             inductors,
@@ -993,7 +1073,13 @@ impl EngineCircuit {
             ic: job.circuit.ic.clone(),
             nodeset: job.circuit.nodeset.clone(),
             gshunt: job.options.gshunt,
+            bias_time: match &job.analysis {
+                sisim_ir::Analysis::Tran(t) => t.simstart,
+                _ => 0.,
+            },
             has_nonlinear,
+            basic,
+            behavior,
             has_high_z_source,
             ibis_pad_vars,
             warnings,
@@ -1109,7 +1195,7 @@ impl EngineCircuit {
     ) {
         for v in &self.vsources {
             let sample: WaveSample = if is_dc {
-                let s = v.waveform.eval(0.0);
+                let s = v.waveform.eval(self.bias_time);
                 if matches!(v.waveform, Waveform::Dc(_)) {
                     WaveSample::voltage(v.dc)
                 } else {
@@ -1148,7 +1234,7 @@ impl EngineCircuit {
                 if matches!(isrc.waveform, Waveform::Dc(_)) {
                     isrc.dc
                 } else {
-                    isrc.waveform.eval(0.0).value
+                    isrc.waveform.eval(self.bias_time).value
                 }
             } else {
                 isrc.waveform.eval(t).value
@@ -1173,6 +1259,14 @@ impl EngineCircuit {
         let mut tb = TripletBuilder::with_capacity(self.num_vars, self.num_vars * 8);
         let mut rhs = vec![0.0_f64; self.num_vars];
 
+        for device in &self.basic {
+            device.stamp(sol, &mut tb, &mut rhs, None);
+        }
+        for source in &self.behavior {
+            let (slopes, offset) = source.linearize(sol, self.bias_time, &self.branch_by_name);
+            source.stamp(source.branch, &slopes, &self.branch_by_name, &mut tb);
+            rhs[source.branch] += offset;
+        }
         self.stamp_static_linear(&mut tb, extra_gmin);
         self.stamp_sources(0.0, true, src_scale, &mut tb, &mut rhs);
 
@@ -1282,6 +1376,9 @@ impl EngineCircuit {
 
     /// Initialize all dynamic element states from DC operating point `sol` (or `uic`).
     pub fn init_from_dc(&mut self, sol: &[f64], uic: bool) {
+        for device in &mut self.basic {
+            device.init(sol);
+        }
         for c in &mut self.capacitors {
             let v0 = if uic {
                 c.ic.unwrap_or_else(|| Self::node_v(sol, c.n1) - Self::node_v(sol, c.n2))
@@ -1387,6 +1484,14 @@ impl EngineCircuit {
         tb.clear();
         let mut rhs = vec![0.0_f64; self.num_vars];
 
+        for device in &self.basic {
+            device.stamp(sol, &mut tb, &mut rhs, Some(method));
+        }
+        for source in &self.behavior {
+            let (slopes, offset) = source.linearize(sol, t_next, &self.branch_by_name);
+            source.stamp(source.branch, &slopes, &self.branch_by_name, &mut tb);
+            rhs[source.branch] += offset;
+        }
         self.stamp_static_linear(&mut tb, 0.0);
         self.stamp_sources(t_next, false, 1.0, &mut tb, &mut rhs);
 
@@ -1545,6 +1650,9 @@ impl EngineCircuit {
 
     /// Commit accepted transient step `(t_new, sol_new)` across all stateful devices.
     pub fn accept_tran_step(&mut self, t_new: f64, method: StepMethod, sol_new: &[f64]) {
+        for device in &mut self.basic {
+            device.commit(sol_new, method);
+        }
         for c in &mut self.capacitors {
             let v_new = Self::node_v(sol_new, c.n1) - Self::node_v(sol_new, c.n2);
             let (a0, b_hist) = method.deriv_coeffs(c.v_n, c.v_nm1, c.i_n / c.c.max(1e-30));
@@ -1667,7 +1775,29 @@ impl EngineCircuit {
     }
 
     /// Evaluate all probe expressions against solution vector `sol`.
-    pub fn eval_probes(&self, probes: &[ProbeSpec], sol: &[f64], out: &mut [f64]) {
+    pub fn eval_probes(&self, t: f64, probes: &[ProbeSpec], sol: &[f64], out: &mut [f64]) {
+        let current = |name: &str| match self.current_index.get(name) {
+            Some(&CurrentIndex::Nonlinear(i)) => self.basic[i].sample(sol).current[0],
+            Some(&CurrentIndex::Resistor(i)) => {
+                let r = &self.resistors[i];
+                (Self::node_v(sol, r.n1) - Self::node_v(sol, r.n2)) * r.g
+            }
+            Some(&CurrentIndex::Capacitor(i)) => self.capacitors[i].i_n,
+            Some(&CurrentIndex::Vccs(i)) => {
+                let g = &self.vccss[i];
+                (Self::node_v(sol, g.nc_pos) - Self::node_v(sol, g.nc_neg)) * g.gm
+            }
+            Some(&CurrentIndex::Cccs(i)) => {
+                let f = &self.cccss[i];
+                sol[f.ctrl_br] * f.gain
+            }
+            Some(&CurrentIndex::Source(i)) => self.isources[i].waveform.eval(t).value,
+            None => self
+                .branch_by_name
+                .get(name)
+                .map(|&br| sol[br])
+                .unwrap_or(0.0),
+        };
         for (idx, p) in probes.iter().enumerate() {
             out[idx] = match &p.expr {
                 ProbeExpr::NodeVoltage(nid) => Self::node_v(sol, *nid),
@@ -1679,11 +1809,24 @@ impl EngineCircuit {
                     }
                     sum
                 }
-                ProbeExpr::BranchCurrent(name) => self
-                    .branch_by_name
-                    .get(&name.to_ascii_lowercase())
-                    .map(|&br| sol[br])
-                    .unwrap_or(0.0),
+                ProbeExpr::Formula(f) => f.evaluate(&f.sample(
+                    t,
+                    |a, b| Self::node_v(sol, a) - Self::node_v(sol, b),
+                    current,
+                )),
+                ProbeExpr::BranchCurrent(name) => current(name),
+                ProbeExpr::Power { device, pos, neg } => {
+                    if let Some(&CurrentIndex::Nonlinear(i)) = self.current_index.get(device) {
+                        let lin = self.basic[i].sample(sol);
+                        lin.pins
+                            .iter()
+                            .zip(lin.current)
+                            .map(|(&n, i)| Self::node_v(sol, n) * i)
+                            .sum()
+                    } else {
+                        (Self::node_v(sol, *pos) - Self::node_v(sol, *neg)) * current(device)
+                    }
+                }
                 ProbeExpr::AcVoltage { pos, neg, .. } => match neg {
                     Some(nn) => Self::node_v(sol, *pos) - Self::node_v(sol, *nn),
                     None => Self::node_v(sol, *pos),

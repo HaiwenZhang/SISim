@@ -46,11 +46,21 @@ pub fn validate_waveforms(
         });
     }
     let n = wave.time.len();
+    let descending = matches!(
+        wave.sweep_kind,
+        crate::ColumnKind::Voltage | crate::ColumnKind::Current
+    ) && wave.time[0] > wave.time[n - 1];
     for (i, &t) in wave.time.iter().enumerate() {
         if !t.is_finite() {
             return Err(ValidationError::NonFiniteTime { index: i });
         }
-        if i > 0 && t <= wave.time[i - 1] {
+        if i > 0
+            && (if descending {
+                t >= wave.time[i - 1]
+            } else {
+                t <= wave.time[i - 1]
+            })
+        {
             return Err(ValidationError::NonMonotonicTime {
                 index: i,
                 prev: wave.time[i - 1],

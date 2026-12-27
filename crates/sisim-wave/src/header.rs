@@ -7,6 +7,7 @@ pub enum ColumnKind {
     Frequency,
     Voltage,
     Current,
+    Power,
     Other,
 }
 
@@ -16,6 +17,7 @@ impl ColumnKind {
             ColumnKind::Time => "time",
             ColumnKind::Frequency => "frequency",
             ColumnKind::Voltage => "voltage",
+            ColumnKind::Power => "power",
             ColumnKind::Current => "current",
             ColumnKind::Other => "notype",
         }
@@ -26,6 +28,7 @@ impl ColumnKind {
             "time" => ColumnKind::Time,
             "frequency" => ColumnKind::Frequency,
             "voltage" => ColumnKind::Voltage,
+            "power" => ColumnKind::Power,
             "current" => ColumnKind::Current,
             _ => ColumnKind::Other,
         }

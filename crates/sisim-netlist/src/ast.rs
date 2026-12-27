@@ -27,16 +27,27 @@ pub enum StmtKind {
     Param(Vec<ParamDef>),
     Model(ModelCard),
     Tran(TranCmd),
+    Dc {
+        source: String,
+        start: String,
+        stop: String,
+        step: String,
+    },
     Ac(AcCmd),
     Lin(LinCmd),
     Op,
+    Sweep(Box<StmtKind>, Vec<String>),
+    Data(String, Vec<String>, Vec<String>),
+    Conditional(String, String),
+    Tf(String, String),
+    Four(String, Vec<String>),
     Option(Vec<OptionItem>),
     Probe(ProbeCmd),
     Print(PrintCmd),
     Measure(MeasureCmd),
     Pat(PatDef),
     Global(Vec<String>),
-    Temp(String),
+    Temp(Vec<String>),
     Ic(Vec<(String, String)>),
     Nodeset(Vec<(String, String)>),
     Alter(Option<String>),
@@ -78,6 +89,10 @@ pub struct FosterPair {
 
 #[derive(Debug, Clone)]
 pub enum ElementKind {
+    Semiconductor {
+        fields: Vec<String>,
+        params: Vec<(String, String)>,
+    },
     Resistor {
         n1: String,
         n2: String,
@@ -170,6 +185,7 @@ pub enum ElementKind {
         params: Vec<(String, String)>,
     },
     Behavioral {
+        voltage: bool,
         n_pos: String,
         n_neg: String,
         expr: String,
@@ -270,6 +286,8 @@ pub struct ModelCard {
 
 #[derive(Debug, Clone)]
 pub struct TranCmd {
+    pub segments: Vec<(String, String)>,
+    pub simstart: Option<String>,
     pub tstep: String,
     pub tstop: String,
     pub tstart: Option<String>,
@@ -304,6 +322,7 @@ pub struct ProbeCmd {
 
 #[derive(Debug, Clone)]
 pub enum ProbeItemAst {
+    Pattern(String),
     Voltage {
         node_pos: String,
         node_neg: Option<String>,

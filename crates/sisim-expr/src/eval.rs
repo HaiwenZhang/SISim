@@ -143,8 +143,40 @@ pub fn eval_expr(expr: &Expr, ctx: &dyn EvalContext) -> Result<f64, EvalError> {
     Ok(val)
 }
 
-fn eval_builtin(name: &str, args: &[f64]) -> Result<f64, EvalError> {
+pub fn eval_builtin(name: &str, args: &[f64]) -> Result<f64, EvalError> {
     match name {
+        "limit" | "clamp" => {
+            check_arity(name, args, 3)?;
+            Ok(args[0].max(args[1]).min(args[2]))
+        }
+        "if" => {
+            check_arity(name, args, 3)?;
+            Ok(if args[0] != 0. { args[1] } else { args[2] })
+        }
+        "table" => {
+            if args.len() < 5 || args.len().is_multiple_of(2) {
+                return Err(EvalError::ArityMismatch {
+                    name: name.into(),
+                    expected: 5,
+                    got: args.len(),
+                });
+            }
+            let x = args[0];
+            let points = args[1..].as_chunks::<2>().0;
+            if points.windows(2).any(|w| w[0][0] >= w[1][0]) {
+                return Err(EvalError::NonFinite);
+            }
+            let i = points.partition_point(|p| p[0] < x);
+            if i == 0 {
+                return Ok(points[0][1]);
+            }
+            if i == points.len() {
+                return Ok(points[i - 1][1]);
+            }
+            let [a, b] = points[i - 1];
+            let [c, d] = points[i];
+            Ok(b + (d - b) * (x - a) / (c - a))
+        }
         "sin" => {
             check_arity(name, args, 1)?;
             Ok(args[0].sin())

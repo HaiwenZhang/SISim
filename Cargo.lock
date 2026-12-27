@@ -397,6 +397,7 @@ dependencies = [
 name = "sisim-ir"
 version = "0.1.0"
 dependencies = [
+ "sisim-expr",
  "sisim-ibis",
  "sisim-source",
  "sisim-touchstone",

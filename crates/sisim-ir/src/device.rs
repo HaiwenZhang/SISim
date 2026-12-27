@@ -136,6 +136,13 @@ pub struct PortDev {
 
 #[derive(Debug, Clone)]
 pub enum DeviceKind {
+    Behavioral {
+        pos: NodeId,
+        neg: NodeId,
+        voltage: bool,
+        formula: crate::Formula,
+    },
+    Nonlinear(NonlinearDevice),
     Resistor {
         n1: NodeId,
         n2: NodeId,
@@ -220,4 +227,74 @@ pub enum DeviceKind {
     SParam(SParamDev),
     IbisBuffer(IbisBufferDev),
     Port(PortDev),
+}
+
+/// Pins are in netlist order, with unused positions grounded.
+#[derive(Debug, Clone, Copy)]
+pub struct NonlinearDevice {
+    pub pins: [NodeId; 4],
+    pub model: BasicModel,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BasicModel {
+    Diode {
+        saturation: f64,
+        emission_voltage: f64,
+        bv: f64,
+        ibv: f64,
+        cjo: f64,
+        tt: f64,
+    },
+    Switch {
+        ron: f64,
+        roff: f64,
+        vt: f64,
+        vh: f64,
+        initial: bool,
+        smooth: f64,
+    },
+    Mos {
+        polarity: f64,
+        beta: f64,
+        threshold: f64,
+        lambda: f64,
+        gamma: f64,
+        phi: f64,
+        body_is: f64,
+        thermal: f64,
+        cgs: f64,
+        cgd: f64,
+    },
+    Bjt {
+        polarity: f64,
+        saturation: f64,
+        vf: f64,
+        vr: f64,
+        bf: f64,
+        br: f64,
+        inv_vaf: f64,
+        cje: f64,
+        cjc: f64,
+        tf: f64,
+    },
+}
+
+impl Device {
+    pub fn output_pair(&self) -> Option<(NodeId, NodeId)> {
+        match &self.kind {
+            DeviceKind::Resistor { n1, n2, .. }
+            | DeviceKind::Inductor { n1, n2, .. }
+            | DeviceKind::Capacitor { n1, n2, .. } => Some((*n1, *n2)),
+            DeviceKind::VSource { n_pos, n_neg, .. }
+            | DeviceKind::ISource { n_pos, n_neg, .. }
+            | DeviceKind::Vcvs { n_pos, n_neg, .. }
+            | DeviceKind::Vccs { n_pos, n_neg, .. }
+            | DeviceKind::Ccvs { n_pos, n_neg, .. }
+            | DeviceKind::Cccs { n_pos, n_neg, .. } => Some((*n_pos, *n_neg)),
+            DeviceKind::Behavioral { pos, neg, .. } => Some((*pos, *neg)),
+            DeviceKind::Nonlinear(d) => Some((d.pins[0], d.pins[1])),
+            _ => None,
+        }
+    }
 }

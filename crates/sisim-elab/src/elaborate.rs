@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The SISim Authors
 
+mod basic;
+mod formula;
+mod plan;
+mod waves;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -64,6 +68,9 @@ pub fn elaborate(
             StmtKind::Tran(_)
                 | StmtKind::Ac(_)
                 | StmtKind::Lin(_)
+                | StmtKind::Dc { .. }
+                | StmtKind::Sweep(..)
+                | StmtKind::Tf(..)
                 | StmtKind::Op
                 | StmtKind::StatEye(_)
         )
@@ -84,23 +91,87 @@ pub fn elaborate(
     let mut jobs = Vec::new();
     let mut all_diags = Vec::new();
 
-    for (label, stmts) in variant_runs {
-        let mut search = SearchPath::new(top_dir.clone());
-        let mut job_diags = Vec::new();
-        if let Some(job) = elaborate_variant(
-            &deck.title,
-            label,
-            &stmts,
-            sources,
-            &mut search,
-            &mut ext_cache,
-            &mut job_diags,
-        ) {
-            jobs.push(job);
+    for (label, mut stmts) in variant_runs {
+        // Each temperature needs its own parameter evaluation and device expansion.
+        let temp = stmts
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, s)| match &s.kind {
+                StmtKind::Temp(list) => Some((i, list.clone())),
+                _ => None,
+            });
+        let count = temp.as_ref().map_or(1, |(_, list)| list.len());
+        for idx in 0..count {
+            let mut label = label.clone();
+            if let Some((i, list)) = &temp {
+                stmts[*i].kind = StmtKind::Temp(vec![list[idx].clone()]);
+                if count > 1 {
+                    label = Some(format!(
+                        "{}temp_{}",
+                        label.map_or(String::new(), |l| format!("{l}_")),
+                        idx + 1
+                    ));
+                }
+            }
+            for plan in plan::build(&stmts, label, &mut all_diags) {
+                let mut points = Vec::new();
+                for (x, variant) in plan.variants {
+                    let mut search = SearchPath::new(top_dir.clone());
+                    if let Some(job) = elaborate_variant(
+                        &deck.title,
+                        plan.label.clone(),
+                        &variant,
+                        sources,
+                        &mut search,
+                        &mut ext_cache,
+                        &mut all_diags,
+                    ) {
+                        if plan.axis.is_some() {
+                            points.push((x, job));
+                        } else {
+                            jobs.push(job);
+                        }
+                    }
+                }
+                if let Some(source) = plan.axis
+                    && let Some((start, first)) = points.first()
+                {
+                    if points.iter().any(|(_, job)| {
+                        !job.probes
+                            .iter()
+                            .map(|p| &p.label)
+                            .eq(first.probes.iter().map(|p| &p.label))
+                    }) {
+                        all_diags.push(Diagnostic::error(
+                            E_SYNTAX,
+                            ".DC parameter sweep changed output columns",
+                            first.analysis_origin.clone(),
+                        ));
+                        continue;
+                    }
+                    let mut job = first.clone();
+                    job.analysis = Analysis::Dc(DcAnalysis {
+                        source,
+                        start: *start,
+                        stop: points.last().unwrap().0,
+                        step: points.get(1).map_or(1., |(x, _)| x - start),
+                        points: points.len(),
+                    });
+                    job.param_points = points;
+                    jobs.push(job);
+                }
+            }
         }
-        all_diags.extend(job_diags);
     }
 
+    if jobs.is_empty() && !all_diags.iter().any(Diagnostic::is_error) {
+        all_diags.push(Diagnostic::error(
+            E_NO_ANALYSIS,
+            "no analysis is active after conditional selection",
+            Origin::synthetic(),
+        ));
+    }
     let has_errors = all_diags.iter().any(Diagnostic::is_error);
     if has_errors {
         Err(all_diags)
@@ -131,6 +202,7 @@ fn elaborate_variant(
     let mut subckts: HashMap<String, SubcktDef> = HashMap::new();
     let mut models: HashMap<String, (ModelCard, Origin)> = HashMap::new();
     let mut pat_defs: HashMap<String, String> = HashMap::new();
+    let mut temperature = None;
     let mut top_params: Vec<(ParamDef, Origin)> = Vec::new();
     let mut top_elements: Vec<Stmt> = Vec::new();
     let mut top_probes: Vec<(ProbeCmd, Origin)> = Vec::new();
@@ -141,6 +213,7 @@ fn elaborate_variant(
     let mut tran_cmd: Option<(TranCmd, Origin)> = None;
     let mut ac_cmd: Option<(AcCmd, Origin)> = None;
     let mut lin_cmd: Option<(LinCmd, Origin)> = None;
+    let mut dc_cmd = None;
     let mut op_origin: Option<Origin> = None;
     let mut stateye_cmd: Option<(Vec<(String, String)>, Origin)> = None;
     let mut ibis_cards: Vec<(sisim_netlist::DotBlockCmd, Origin)> = Vec::new();
@@ -231,15 +304,26 @@ fn elaborate_variant(
                     globals.insert(n.to_ascii_lowercase());
                 }
             }
-            StmtKind::Temp(t) => {
-                if let Ok(val) = sisim_expr::parse_number(t.trim()) {
-                    options.temp_c = val;
-                }
-            }
+            StmtKind::Temp(t) => temperature = Some((&t[0], &stmt.origin)),
             StmtKind::Tran(tc) => tran_cmd = Some((tc.clone(), stmt.origin.clone())),
             StmtKind::Ac(ac) => ac_cmd = Some((ac.clone(), stmt.origin.clone())),
             StmtKind::Lin(lin) => lin_cmd = Some((lin.clone(), stmt.origin.clone())),
-            StmtKind::Op => op_origin = Some(stmt.origin.clone()),
+            StmtKind::Dc {
+                source,
+                start,
+                stop,
+                step,
+            } => {
+                if dc_cmd.is_some() {
+                    diags.push(Diagnostic::error(
+                        E_SYNTAX,
+                        "only one .DC sweep per job is supported",
+                        stmt.origin.clone(),
+                    ));
+                }
+                dc_cmd = Some((source, start, stop, step, stmt.origin.clone()));
+            }
+            StmtKind::Tf(..) | StmtKind::Op => op_origin = Some(stmt.origin.clone()),
             StmtKind::StatEye(params) => stateye_cmd = Some((params.clone(), stmt.origin.clone())),
             StmtKind::Probe(pc) => top_probes.push((pc.clone(), stmt.origin.clone())),
             StmtKind::Print(pc) => top_prints.push((pc.clone(), stmt.origin.clone())),
@@ -254,7 +338,11 @@ fn elaborate_variant(
             StmtKind::Shape(c) => fs_env.register_shape(c),
             StmtKind::LayerStack(c) => fs_env.register_layerstack(c),
             StmtKind::FsOptions(c) => fs_env.register_fsoptions(c),
-            StmtKind::Option(_)
+            StmtKind::Sweep(..)
+            | StmtKind::Conditional(..)
+            | StmtKind::Data(..)
+            | StmtKind::Four(..)
+            | StmtKind::Option(_)
             | StmtKind::End
             | StmtKind::Alter(_)
             | StmtKind::Subckt(_)
@@ -280,15 +368,23 @@ fn elaborate_variant(
     // 2. Resolve top-level parameters
     let mut top_scope = ParamScope::new();
     top_scope.define_batch(&top_params, diags);
+    if let Some((t, origin)) = temperature {
+        options.temp_c = top_scope.eval_str(t, origin, diags)?;
+        if !options.temp_c.is_finite() || options.temp_c <= -273.15 {
+            diags.push(Diagnostic::error(E_SYNTAX, "invalid .TEMP", origin.clone()));
+            return None;
+        }
+    }
 
     // 3. Expand elements recursively into flat IR Circuit
     let mut nodes = NodeTable::new();
     let mut devices = Vec::new();
     let mut ctx = ExpandCtx {
+        options: &options,
         nodes: &mut nodes,
         devices: &mut devices,
         subckts: &subckts,
-        models: &models,
+        models: &mut models,
         pat_defs: &pat_defs,
         globals: &globals,
         fs_env: &fs_env,
@@ -352,24 +448,24 @@ fn elaborate_variant(
         );
     }
 
-    // 4. Elaborate `.IC` and `.NODESET`
+    formula::sense_currents(&mut devices, &mut nodes, diags);
+    // 4. Elaborate initial conditions and operating point hints.
     let mut ic = Vec::new();
-    for (pairs, origin) in &ic_cmds {
-        for (node_name, val_str) in pairs {
-            if let Some(nid) = nodes.lookup(node_name)
-                && let Some(v) = top_scope.eval_str(val_str, origin, diags)
-            {
-                ic.push((nid, v));
-            }
-        }
-    }
     let mut nodeset = Vec::new();
-    for (pairs, origin) in &nodeset_cmds {
-        for (node_name, val_str) in pairs {
-            if let Some(nid) = nodes.lookup(node_name)
-                && let Some(v) = top_scope.eval_str(val_str, origin, diags)
-            {
-                nodeset.push((nid, v));
+    for (cmds, dest) in [(&ic_cmds, &mut ic), (&nodeset_cmds, &mut nodeset)] {
+        for (pairs, origin) in cmds {
+            for (node_name, val_str) in pairs {
+                let Some(nid) = nodes.lookup(node_name) else {
+                    diags.push(Diagnostic::error(
+                        E_SYNTAX,
+                        format!("unknown initial condition node '{node_name}'"),
+                        origin.clone(),
+                    ));
+                    continue;
+                };
+                if let Some(v) = top_scope.eval_str(val_str, origin, diags) {
+                    dest.push((nid, v));
+                }
             }
         }
     }
@@ -396,7 +492,67 @@ fn elaborate_variant(
         cfg
     });
 
-    let (analysis, analysis_origin) = if let Some((se_params, origin)) = stateye_cmd {
+    let (analysis, analysis_origin) = if let Some((source, start, stop, step, origin)) = dc_cmd {
+        if tran_cmd.is_some() || ac_cmd.is_some() || stateye_cmd.is_some() || lin_cmd.is_some() {
+            diags.push(Diagnostic::error(
+                E_SYNTAX,
+                ".DC cannot share a job with .TRAN, .AC, .LIN or .STATEYE",
+                origin,
+            ));
+            return None;
+        }
+        if !devices.iter().any(|dev| {
+            dev.name.eq_ignore_ascii_case(source)
+                && matches!(
+                    dev.kind,
+                    DeviceKind::VSource { .. } | DeviceKind::ISource { .. }
+                )
+        }) {
+            diags.push(Diagnostic::error(
+                E_UNDEF_ELEMENT,
+                format!(".DC requires an independent voltage or current source, got '{source}'"),
+                origin,
+            ));
+            return None;
+        }
+        let mut eval = |raw: &str| {
+            top_scope.eval_str(
+                raw.trim_matches(['\'', '"', '[', ']', '{', '}']),
+                &origin,
+                diags,
+            )
+        };
+        let (start, stop, step) = (eval(start)?, eval(stop)?, eval(step)?);
+        let intervals = (stop - start) / step;
+        if !step.is_finite()
+            || !intervals.is_finite()
+            || intervals < 0.0
+            || intervals >= usize::MAX as f64
+            || (start != stop && start + step == start)
+        {
+            diags.push(Diagnostic::error(
+                E_SYNTAX,
+                "invalid .DC range: use finite values and a nonzero step toward STOP",
+                origin,
+            ));
+            return None;
+        }
+        let points = (intervals + 4.0 * f64::EPSILON * intervals).floor() as usize;
+        let Some(points) = points.checked_add(1) else {
+            diags.push(Diagnostic::error(E_SYNTAX, "too many .DC points", origin));
+            return None;
+        };
+        (
+            Analysis::Dc(DcAnalysis {
+                source: source.clone(),
+                start,
+                stop,
+                step,
+                points,
+            }),
+            origin,
+        )
+    } else if let Some((se_params, origin)) = stateye_cmd {
         let ui = se_params
             .iter()
             .find(|(k, _)| k == "t" || k == "ui")
@@ -448,17 +604,50 @@ fn elaborate_variant(
         )
     } else if let Some((tc, origin)) = tran_cmd {
         let tstep = top_scope.eval_str(&tc.tstep, &origin, diags)?;
-        let tstop = top_scope.eval_str(&tc.tstop, &origin, diags)?;
-        let tstart = match &tc.tstart {
+        let mut tstop = top_scope.eval_str(&tc.tstop, &origin, diags)?;
+        let mut tstart = match &tc.tstart {
             Some(s) => top_scope.eval_str(s, &origin, diags)?,
             None => 0.0,
         };
-        let tmax = match &tc.tmax {
+        let mut tmax = match &tc.tmax {
             Some(s) => Some(top_scope.eval_str(s, &origin, diags)?),
             None => None,
         };
+        let simstart = match &tc.simstart {
+            Some(v) => top_scope.eval_str(v, &origin, diags)?,
+            None => 0.,
+        };
+        let mut segments = vec![(tstop, tstep)];
+        for (step, end) in &tc.segments {
+            let h = top_scope.eval_str(step, &origin, diags)?;
+            let until = top_scope.eval_str(end, &origin, diags)?;
+            if until <= tstop && tc.segments.len() == 1 && tc.tstart.is_none() && tc.tmax.is_none()
+            {
+                tstart = h;
+                tmax = Some(until);
+                break;
+            }
+            if h <= 0. || until <= tstop {
+                diags.push(Diagnostic::error(E_SYNTAX, "invalid .TRAN segment", origin));
+                return None;
+            }
+            segments.push((until, h));
+            tstop = until;
+        }
+        if tstep <= 0.
+            || simstart < 0.
+            || simstart >= tstop
+            || tstart > tstop
+            || tstart < 0.
+            || tmax.is_some_and(|m| m <= 0.)
+        {
+            diags.push(Diagnostic::error(E_SYNTAX, "invalid .TRAN times", origin));
+            return None;
+        }
         (
             Analysis::Tran(TranAnalysis {
+                simstart,
+                segments,
                 tstep,
                 tstop,
                 tstart,
@@ -472,7 +661,7 @@ fn elaborate_variant(
     } else {
         diags.push(Diagnostic::error(
             E_NO_ANALYSIS,
-            "no analysis command (.TRAN, .AC, .LIN, .OP, or .STATEYE) specified in netlist",
+            "no analysis command (.DC, .TRAN, .AC, .LIN, .OP, or .STATEYE) specified in netlist",
             Origin::synthetic(),
         ));
         return None;
@@ -490,6 +679,24 @@ fn elaborate_variant(
         let probe_is_ac = is_ac_analysis || pc.analysis.as_deref() == Some("ac");
         for item in &pc.items {
             match item {
+                ProbeItemAst::Pattern(raw) => {
+                    if crate::measure::expand_output(
+                        raw,
+                        probe_is_ac,
+                        &nodes,
+                        &devices,
+                        &mut probes,
+                        origin,
+                    )
+                    .is_empty()
+                    {
+                        diags.push(Diagnostic::error(
+                            E_UNDEF_ELEMENT,
+                            format!("no supported output matches '{raw}'"),
+                            origin.clone(),
+                        ));
+                    }
+                }
                 ProbeItemAst::Voltage {
                     node_pos,
                     node_neg,
@@ -595,7 +802,17 @@ fn elaborate_variant(
                     });
                 }
                 ProbeItemAst::ParExpr { alias, expr, raw } => {
-                    if let Some(pexpr) = bind_par_probe_expr(expr, &nodes, origin, raw, diags) {
+                    let bound = bind_par_probe_expr(expr, &nodes, origin, raw, &mut vec![])
+                        .or_else(|| {
+                            match formula::bind(expr, &top_scope, "", |n| nodes.lookup(n)) {
+                                Ok(f) => Some(ProbeExpr::Formula(f)),
+                                Err(e) => {
+                                    diags.push(Diagnostic::error(E_EXPR_SYNTAX, e, origin.clone()));
+                                    None
+                                }
+                            }
+                        });
+                    if let Some(pexpr) = bound {
                         probes.push(ProbeSpec {
                             label: alias.to_ascii_lowercase(),
                             expr: pexpr,
@@ -608,15 +825,59 @@ fn elaborate_variant(
         }
     }
 
+    // Intern inline PAR expressions before resolving PRINT and MEASURE column references.
+    for (items, origin) in top_prints
+        .iter()
+        .map(|(p, o)| (&p.items, o))
+        .chain(top_measures.iter().map(|(m, o)| (&m.raw_args, o)))
+    {
+        for item in items {
+            let label = item.to_ascii_lowercase();
+            if label.starts_with("par(") && label.ends_with(')') {
+                match formula::bind(&item[4..item.len() - 1], &top_scope, "", |n| {
+                    nodes.lookup(n)
+                }) {
+                    Ok(f) => probes.push(ProbeSpec {
+                        label,
+                        expr: ProbeExpr::Formula(f),
+                        origin: origin.clone(),
+                    }),
+                    Err(e) => diags.push(Diagnostic::error(E_EXPR_SYNTAX, e, origin.clone())),
+                }
+            }
+        }
+    }
+    for p in &probes {
+        if let ProbeExpr::Formula(f) = &p.expr {
+            for input in &f.inputs {
+                if let Input::Current(name) = input
+                    && !devices.iter().any(|d| d.name == *name)
+                {
+                    diags.push(Diagnostic::error(
+                        E_UNDEF_ELEMENT,
+                        format!("unknown current probe '{name}'"),
+                        p.origin.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // An explicit output may also be selected by one or more wildcards.
+    let mut labels = HashSet::new();
+    probes.retain(|p| labels.insert(p.label.clone()));
+
     // 7. Elaborate `.MEASURE` and `.PRINT` (auto-interning referenced probes)
     let default_domain = match &analysis {
         Analysis::Tran(_) => MeasureDomain::Tran,
         Analysis::Ac(_) => MeasureDomain::Ac,
         Analysis::StatEye(_) => MeasureDomain::StatEye,
+        Analysis::Dc(_) => MeasureDomain::Dc,
         Analysis::Op => MeasureDomain::Op,
     };
     let mut measures = Vec::new();
     for (mc, origin) in &top_measures {
+        let before = diags.len();
         if let Some(spec) = elaborate_measure(
             mc,
             default_domain,
@@ -628,6 +889,16 @@ fn elaborate_variant(
             diags,
         ) {
             measures.push(spec);
+        } else if diags.len() == before {
+            diags.push(Diagnostic::error(
+                E_SYNTAX,
+                format!(
+                    "invalid .MEASURE '{}' or unresolved probe: {}",
+                    mc.name,
+                    mc.raw_args.join(" ")
+                ),
+                origin.clone(),
+            ));
         }
     }
     let mut prints = Vec::new();
@@ -639,14 +910,70 @@ fn elaborate_variant(
             &devices,
             &mut probes,
             origin,
+            diags,
         ));
     }
 
-    // If `.TRAN`/`.AC` has no explicit probes and `.option probe` is not set, probe all non-ground nodes
-    if probes.is_empty()
-        && matches!(analysis, Analysis::Tran(_) | Analysis::Ac(_))
-        && !options.probe_only
-    {
+    let mut tf = Vec::new();
+    let mut four = Vec::new();
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Tf(output, source) => {
+                if let Some(idx) = crate::measure::intern_probe_token(
+                    output,
+                    false,
+                    &nodes,
+                    &devices,
+                    &mut probes,
+                    &stmt.origin,
+                ) && devices.iter().any(|d| {
+                    d.name.eq_ignore_ascii_case(source)
+                        && matches!(
+                            d.kind,
+                            DeviceKind::VSource { .. } | DeviceKind::ISource { .. }
+                        )
+                }) {
+                    tf.push((idx, source.clone()));
+                } else {
+                    diags.push(Diagnostic::error(
+                        E_SYNTAX,
+                        "invalid .TF output or input source",
+                        stmt.origin.clone(),
+                    ));
+                }
+            }
+            StmtKind::Four(freq, outputs) => {
+                let f = top_scope.eval_str(freq, &stmt.origin, diags)?;
+                let cols = outputs
+                    .iter()
+                    .flat_map(|o| {
+                        crate::measure::expand_output(
+                            o,
+                            false,
+                            &nodes,
+                            &devices,
+                            &mut probes,
+                            &stmt.origin,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if f <= 0.
+                    || cols.is_empty()
+                    || !matches!(&analysis,Analysis::Tran(t) if t.tstop-t.tstart.max(t.simstart)>=1./f*(1.-1e-12))
+                {
+                    diags.push(Diagnostic::error(
+                        E_SYNTAX,
+                        ".FOUR requires valid probes and a full period of transient output",
+                        stmt.origin.clone(),
+                    ));
+                }
+                four.push((f, cols));
+            }
+            _ => {}
+        }
+    }
+    // If an electrical analysis has no explicit probes and `.option probe` is not set, probe all non-ground nodes
+    if probes.is_empty() && !matches!(analysis, Analysis::StatEye(_)) && !options.probe_only {
         for idx in 1..nodes.num_nodes() {
             let nid = NodeId(idx as u32);
             let name = nodes.name(nid).to_string();
@@ -667,6 +994,29 @@ fn elaborate_variant(
         }
     }
 
+    for (f, origin) in devices
+        .iter()
+        .filter_map(|d| match &d.kind {
+            DeviceKind::Behavioral { formula, .. } => Some((formula, &d.origin)),
+            _ => None,
+        })
+        .chain(probes.iter().filter_map(|p| match &p.expr {
+            ProbeExpr::Formula(f) => Some((f, &p.origin)),
+            _ => None,
+        }))
+    {
+        for input in &f.inputs {
+            if let Input::Current(name) = input
+                && !devices.iter().any(|d| d.name == *name)
+            {
+                diags.push(Diagnostic::error(
+                    E_UNDEF_ELEMENT,
+                    format!("undefined current {name}"),
+                    origin.clone(),
+                ));
+            }
+        }
+    }
     let mut params_snapshot: Vec<(String, f64)> = top_scope
         .values
         .iter()
@@ -675,6 +1025,9 @@ fn elaborate_variant(
     params_snapshot.sort_by(|a, b| a.0.cmp(&b.0));
 
     Some(SimJob {
+        tf,
+        four,
+        param_points: Vec::new(),
         title: title.to_string(),
         label,
         circuit: Circuit {
@@ -886,6 +1239,15 @@ fn apply_options(
                     opts.gmin = v;
                 }
             }
+            "tnom" | "temp" => {
+                if let Some(v) = val.and_then(|v| sisim_expr::parse_number(v).ok()) {
+                    if item.name == "tnom" {
+                        opts.tnom_c = v;
+                    } else {
+                        opts.temp_c = v;
+                    }
+                }
+            }
             "gshunt" => {
                 if let Some(v) = val.and_then(|s| sisim_expr::parse_number(s).ok()) {
                     opts.gshunt = v;
@@ -937,10 +1299,11 @@ fn apply_options(
 }
 
 struct ExpandCtx<'a> {
+    options: &'a Options,
     nodes: &'a mut NodeTable,
     devices: &'a mut Vec<Device>,
     subckts: &'a HashMap<String, SubcktDef>,
-    models: &'a HashMap<String, (ModelCard, Origin)>,
+    models: &'a mut HashMap<String, (ModelCard, Origin)>,
     pat_defs: &'a HashMap<String, String>,
     globals: &'a HashSet<String>,
     fs_env: &'a crate::system_ibis::FieldSolverEnv,
@@ -1003,78 +1366,113 @@ fn expand_element(
     let dev_name = qualify_name(hier, &card.name);
 
     match &card.kind {
+        ElementKind::Semiconductor { fields, params } => basic::expand(
+            &dev_name,
+            card.name.chars().next().unwrap().to_ascii_uppercase(),
+            fields,
+            params,
+            hier,
+            port_map,
+            scope,
+            &dev_origin,
+            ctx,
+        ),
         ElementKind::Resistor {
             n1,
             n2,
             value,
             params,
+        }
+        | ElementKind::Inductor {
+            n1,
+            n2,
+            value,
+            params,
+        }
+        | ElementKind::Capacitor {
+            n1,
+            n2,
+            value,
+            params,
         } => {
             let n1 = map_node(n1, hier, port_map, ctx);
             let n2 = map_node(n2, hier, port_map, ctx);
-            let mult = find_kv(params, "m")
-                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
-                .filter(|&m| m > 0.0)
-                .unwrap_or(1.0);
-            if let Some(r) = scope.eval_str(value, &dev_origin, ctx.diags) {
+            let mut value_of = |keys: &[&str], default: f64| {
+                keys.iter()
+                    .find_map(|k| find_kv(params, k))
+                    .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
+                    .unwrap_or(default)
+            };
+            let rs = value_of(&["esr", "rser", "rs"], 0.);
+            let rp = value_of(&["rpar", "rp", "rleak"], f64::INFINITY);
+            let cp = value_of(&["cpar", "cp"], 0.);
+            let dt = ctx.options.temp_c + value_of(&["dtemp"], 0.) - ctx.options.tnom_c;
+            let factor = value_of(&["scale"], 1.)
+                * (1. + dt * (value_of(&["tc1", "tc"], 0.) + dt * value_of(&["tc2"], 0.)));
+            if rs < 0. || rp <= 0. || cp < 0. || factor <= 0. {
+                ctx.diags.push(Diagnostic::error(
+                    E_SYNTAX,
+                    "invalid passive parasitic or temperature scale",
+                    dev_origin,
+                ));
+                return;
+            }
+            if rp.is_finite() {
                 ctx.devices.push(Device {
-                    name: dev_name,
+                    name: format!("{dev_name}#rp"),
+                    origin: dev_origin.clone(),
                     kind: DeviceKind::Resistor {
                         n1,
                         n2,
-                        resistance: r / mult,
+                        resistance: rp,
                     },
-                    origin: dev_origin,
                 });
             }
-        }
-        ElementKind::Capacitor {
-            n1,
-            n2,
-            value,
-            params,
-        } => {
-            let n1 = map_node(n1, hier, port_map, ctx);
-            let n2 = map_node(n2, hier, port_map, ctx);
-            let ic = find_kv(params, "ic").and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags));
-            let mult = find_kv(params, "m")
-                .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
-                .filter(|&m| m > 0.0)
-                .unwrap_or(1.0);
-            if let Some(c) = scope.eval_str(value, &dev_origin, ctx.diags) {
+            if cp > 0. {
                 ctx.devices.push(Device {
-                    name: dev_name,
+                    name: format!("{dev_name}#cp"),
+                    origin: dev_origin.clone(),
                     kind: DeviceKind::Capacitor {
                         n1,
                         n2,
-                        capacitance: c * mult,
-                        ic,
+                        capacitance: cp,
+                        ic: None,
                     },
-                    origin: dev_origin,
                 });
             }
-        }
-        ElementKind::Inductor {
-            n1,
-            n2,
-            value,
-            params,
-        } => {
-            let n1 = map_node(n1, hier, port_map, ctx);
-            let n2 = map_node(n2, hier, port_map, ctx);
+            let n1 = if rs > 0. {
+                basic::series_node(&dev_name, "rs", n1, rs, &dev_origin, ctx)
+            } else {
+                n1
+            };
             let ic = find_kv(params, "ic").and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags));
             let mult = find_kv(params, "m")
                 .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
                 .filter(|&m| m > 0.0)
                 .unwrap_or(1.0);
-            if let Some(l) = scope.eval_str(value, &dev_origin, ctx.diags) {
-                ctx.devices.push(Device {
-                    name: dev_name,
-                    kind: DeviceKind::Inductor {
+            if let Some(x) = scope.eval_str(value, &dev_origin, ctx.diags) {
+                let kind = match &card.kind {
+                    ElementKind::Capacitor { .. } => DeviceKind::Capacitor {
                         n1,
                         n2,
-                        inductance: l / mult,
+                        capacitance: x * factor * mult,
                         ic,
                     },
+                    ElementKind::Inductor { .. } => DeviceKind::Inductor {
+                        n1,
+                        n2,
+                        inductance: x * factor / mult,
+                        ic,
+                    },
+                    _ => DeviceKind::Resistor {
+                        n1,
+                        n2,
+                        resistance: x * factor / mult,
+                    },
+                };
+                ctx.devices.push(Device {
+                    name: dev_name,
+                    kind,
                     origin: dev_origin,
                 });
             }
@@ -1102,7 +1500,7 @@ fn expand_element(
             let np = map_node(n_pos, hier, port_map, ctx);
             let nn = map_node(n_neg, hier, port_map, ctx);
             let wf = if let Some(wf_ast) = waveform {
-                match elaborate_waveform(wf_ast, scope, ctx.pat_defs, &dev_origin, ctx.diags) {
+                match waves::source(wf_ast, params, scope, &dev_origin, ctx) {
                     Some(w) => w,
                     None => return,
                 }
@@ -1157,7 +1555,7 @@ fn expand_element(
             let np = map_node(n_pos, hier, port_map, ctx);
             let nn = map_node(n_neg, hier, port_map, ctx);
             let wf = if let Some(wf_ast) = waveform {
-                match elaborate_waveform(wf_ast, scope, ctx.pat_defs, &dev_origin, ctx.diags) {
+                match waves::source(wf_ast, params, scope, &dev_origin, ctx) {
                     Some(w) => w,
                     None => return,
                 }
@@ -1385,9 +1783,45 @@ fn expand_element(
                 origin: dev_origin,
             });
         }
+        ElementKind::WLine { nodes, params }
+            if nodes
+                .get(3)
+                .and_then(|n| ctx.models.get(&n.to_ascii_lowercase()))
+                .is_some_and(|(m, _)| m.model_type == "csw") =>
+        {
+            basic::expand(
+                &dev_name,
+                'W',
+                nodes,
+                params,
+                hier,
+                port_map,
+                scope,
+                &dev_origin,
+                ctx,
+            );
+        }
         ElementKind::WLine { nodes, params } => {
             elaborate_wline(
                 &dev_name,
+                nodes,
+                params,
+                hier,
+                port_map,
+                scope,
+                &dev_origin,
+                ctx,
+            );
+        }
+        ElementKind::SParam { nodes, params }
+            if nodes
+                .get(4)
+                .and_then(|n| ctx.models.get(&n.to_ascii_lowercase()))
+                .is_some_and(|(m, _)| m.model_type == "sw") =>
+        {
+            basic::expand(
+                &dev_name,
+                'S',
                 nodes,
                 params,
                 hier,
@@ -1421,12 +1855,31 @@ fn expand_element(
                 ctx,
             );
         }
-        ElementKind::Behavioral { .. } => {
-            ctx.diags.push(Diagnostic::error(
-                E_CAP_UNSUPPORTED,
-                format!("behavioral B source '{}' is not yet supported", card.name),
-                dev_origin,
-            ));
+        ElementKind::Behavioral {
+            n_pos,
+            n_neg,
+            voltage,
+            expr,
+        } => {
+            let pos = map_node(n_pos, hier, port_map, ctx);
+            let neg = map_node(n_neg, hier, port_map, ctx);
+            match formula::bind(expr, scope, hier, |n| {
+                Some(map_node(n, hier, port_map, ctx))
+            }) {
+                Ok(formula) => ctx.devices.push(Device {
+                    name: dev_name,
+                    origin: dev_origin,
+                    kind: DeviceKind::Behavioral {
+                        pos,
+                        neg,
+                        voltage: *voltage,
+                        formula,
+                    },
+                }),
+                Err(e) => ctx
+                    .diags
+                    .push(Diagnostic::error(E_EXPR_SYNTAX, e, dev_origin)),
+            }
         }
         ElementKind::Port {
             nodes,
@@ -1445,9 +1898,7 @@ fn expand_element(
                 .and_then(|s| scope.eval_str(s, &dev_origin, ctx.diags))
                 .unwrap_or(50.0);
             let wf = match waveform {
-                Some(wf_ast) => {
-                    elaborate_waveform(wf_ast, scope, ctx.pat_defs, &dev_origin, ctx.diags)
-                }
+                Some(wf_ast) => waves::source(wf_ast, params, scope, &dev_origin, ctx),
                 None => None,
             };
             let ac = find_kv(params, "ac_mag")
@@ -1643,6 +2094,18 @@ fn expand_element(
             });
             child_scope.define_batch(&sub_defs, ctx.diags);
 
+            // Models declared in this instance can shadow a parent model, including
+            // when the declaration appears after the element that references it.
+            let mut shadowed = Vec::new();
+            for s in &def.body {
+                if let StmtKind::Model(model) = &s.kind {
+                    let key = model.name.to_ascii_lowercase();
+                    let old = ctx
+                        .models
+                        .insert(key.clone(), (model.clone(), s.origin.clone()));
+                    shadowed.push((key, old));
+                }
+            }
             for s in &def.body {
                 if let StmtKind::Element(child_card) = &s.kind {
                     expand_element(
@@ -1654,6 +2117,13 @@ fn expand_element(
                         depth + 1,
                         ctx,
                     );
+                }
+            }
+            for (key, old) in shadowed.into_iter().rev() {
+                if let Some(model) = old {
+                    ctx.models.insert(key, model);
+                } else {
+                    ctx.models.remove(&key);
                 }
             }
         }

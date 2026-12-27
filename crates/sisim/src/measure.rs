@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use sisim_expr::{EvalContext, EvalError, eval_expr, parse_expr};
 use sisim_ir::{MeasureDomain, MeasureOp, SimJob, WhenRhs};
 use sisim_wave::{
-    MeasureRecord, Waveforms, eval_at, eval_stat, find_crossing, find_signal_crossing,
+    MeasureRecord, Waveforms, derivative_at, eval_at, eval_stat, find_crossing,
+    find_signal_crossing, pp_jitter,
 };
 
 struct MeasureEvalCtx {
@@ -63,7 +64,14 @@ pub fn evaluate_job_measures(
                 let t2 = find_crossing(&w.time, y_tg, *targ_val, *targ_edge)?;
                 Some(t2 - t1)
             }),
+            MeasureOp::PpJitter {
+                probe,
+                val,
+                edge,
+                kind,
+            } => wf.and_then(|w| pp_jitter(&w.time, w.data.get(*probe)?, *val, *edge, *kind)),
             MeasureOp::When {
+                derivative,
                 find_probe,
                 lhs_probe,
                 rhs,
@@ -80,14 +88,31 @@ pub fn evaluate_job_measures(
                 match find_probe {
                     Some(fp) => {
                         let y_f = w.data.get(*fp)?;
-                        eval_at(&w.time, y_f, x_cross)
+                        if *derivative {
+                            derivative_at(&w.time, y_f, x_cross)
+                        } else {
+                            eval_at(&w.time, y_f, x_cross)
+                        }
                     }
                     None => Some(x_cross),
                 }
             }),
-            MeasureOp::FindAt { probe, at } => wf.and_then(|w| {
+            MeasureOp::FindAt {
+                probe,
+                at,
+                derivative,
+                from,
+                to,
+            } => wf.and_then(|w| {
+                if from.is_some_and(|x| *at < x) || to.is_some_and(|x| *at > x) {
+                    return None;
+                }
                 let y = w.data.get(*probe)?;
-                eval_at(&w.time, y, *at)
+                if *derivative {
+                    derivative_at(&w.time, y, *at)
+                } else {
+                    eval_at(&w.time, y, *at)
+                }
             }),
             MeasureOp::Stat {
                 kind,
@@ -115,9 +140,11 @@ pub fn evaluate_job_measures(
 pub fn measure_file_ext(job: &SimJob) -> &'static str {
     let first_dom = job.measures.first().map(|m| m.domain);
     match first_dom {
+        Some(MeasureDomain::Dc) => "ms0",
         Some(MeasureDomain::Ac) => "ma0",
         Some(MeasureDomain::StatEye) => "mste0",
         _ => match job.analysis {
+            sisim_ir::Analysis::Dc(_) => "ms0",
             sisim_ir::Analysis::Ac(_) => "ma0",
             sisim_ir::Analysis::StatEye(_) => "mste0",
             _ => "mt0",

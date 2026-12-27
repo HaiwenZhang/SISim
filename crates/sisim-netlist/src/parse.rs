@@ -14,8 +14,57 @@ pub fn parse_loaded_lines(
     diags: &mut Vec<Diagnostic>,
 ) -> Deck {
     let mut stmts = Vec::with_capacity(lines.len());
-    for ll in lines {
+    let mut lines = lines.into_iter();
+    while let Some(ll) = lines.next() {
         let origin = Origin::top(ll.span).with_include_chain(ll.include_chain.clone());
+        if ll
+            .text
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case(".data"))
+        {
+            let mut fields = ll.text.split_whitespace().skip(1);
+            let name = fields.next().unwrap_or("").to_ascii_lowercase();
+            let mut keys = Vec::new();
+            let mut values = Vec::new();
+            for token in fields {
+                if !values.is_empty() || sisim_expr::parse_number(token).is_ok() {
+                    values.push(token.to_string());
+                } else {
+                    keys.push(token.to_ascii_lowercase());
+                }
+            }
+            let mut closed = false;
+            for row in lines.by_ref() {
+                if row.text.trim().eq_ignore_ascii_case(".enddata") {
+                    closed = true;
+                    break;
+                }
+                match tokenize_fields(&row.text) {
+                    Ok(fields) => values.extend(fields.iter().map(|f| f.as_str().to_string())),
+                    Err(e) => diags.push(Diagnostic::error(E_SYNTAX, e, origin.clone())),
+                }
+            }
+            if !closed
+                || name.is_empty()
+                || keys.is_empty()
+                || values.is_empty()
+                || !values.len().is_multiple_of(keys.len())
+            {
+                diags.push(Diagnostic::error(
+                    E_SYNTAX,
+                    "malformed .DATA table or missing .ENDDATA",
+                    origin,
+                ));
+            } else {
+                stmts.push(Stmt {
+                    kind: StmtKind::Data(name, keys, values),
+                    origin,
+                    raw: ll.text,
+                });
+            }
+            continue;
+        }
         // Fast path for huge `G... FOSTER` / `G... LAPLACE` lines (30k–190k lines in HFSS/BBS exports)
         if let Some(foster_stmt) = try_parse_foster_fast(&ll.text, &origin, diags)
             .or_else(|| try_parse_laplace_fast(&ll.text, &origin, diags))
@@ -362,8 +411,79 @@ fn parse_dot_cmd(
     diags: &mut Vec<Diagnostic>,
 ) -> Option<StmtKind> {
     let cmd = cmd_raw.to_ascii_lowercase();
+    if matches!(cmd.as_str(), ".tran" | ".tr" | ".ac" | ".dc") {
+        if let Some(i) = args
+            .iter()
+            .position(|f| matches!(f,Field::Word(w) if w.eq_ignore_ascii_case("sweep")))
+        {
+            let inner = parse_dot_cmd(cmd_raw, &args[..i], raw_line, origin, diags)?;
+            return Some(StmtKind::Sweep(
+                Box::new(inner),
+                args[i + 1..].iter().map(Field::raw_value).collect(),
+            ));
+        }
+        if cmd == ".dc" && matches!(args,[Field::KeyVal{key,..}] if key=="data") {
+            return Some(StmtKind::Sweep(
+                Box::new(StmtKind::Op),
+                vec![args[0].raw_value()],
+            ));
+        }
+    }
     match cmd.as_str() {
+        ".if" | ".elseif" | ".else" | ".endif" => Some(StmtKind::Conditional(
+            cmd,
+            raw_line.trim()[cmd_raw.len()..].trim().to_string(),
+        )),
+        ".tf" if args.len() == 2 => Some(StmtKind::Tf(
+            args[0].raw_value(),
+            args[1].as_str().to_ascii_lowercase(),
+        )),
+        ".four" if args.len() >= 2 => Some(StmtKind::Four(
+            args[0].as_str().to_string(),
+            args[1..].iter().map(Field::raw_value).collect(),
+        )),
         ".end" => Some(StmtKind::End),
+        ".dc" => {
+            let values = match args {
+                [Field::Word(source), a, b, c] => {
+                    let fields = [a, b, c];
+                    let value = |key: &str| {
+                        fields.iter().find_map(|f| match f {
+                            Field::KeyVal { key: k, val } if k == key => Some(val.clone()),
+                            _ => None,
+                        })
+                    };
+                    if fields.iter().any(|f| matches!(f, Field::KeyVal { .. })) {
+                        value("start")
+                            .zip(value("stop"))
+                            .zip(value("step"))
+                            .map(|((a, b), c)| (source, a, b, c))
+                    } else {
+                        Some((
+                            source,
+                            a.as_str().to_owned(),
+                            b.as_str().to_owned(),
+                            c.as_str().to_owned(),
+                        ))
+                    }
+                }
+                _ => None,
+            };
+            let Some((source, start, stop, step)) = values else {
+                diags.push(Diagnostic::error(
+                    E_SYNTAX,
+                    "expected .DC source start stop step or .DC source START=... STOP=... STEP=...",
+                    origin.clone(),
+                ));
+                return None;
+            };
+            Some(StmtKind::Dc {
+                source: source.to_ascii_lowercase(),
+                start,
+                stop,
+                step,
+            })
+        }
         ".op" => Some(StmtKind::Op),
         ".option" | ".options" | ".opt" => {
             let mut items = Vec::new();
@@ -381,29 +501,50 @@ fn parse_dot_cmd(
             }
             Some(StmtKind::Option(items))
         }
-        ".tran" => {
+        ".tran" | ".tr" => {
             let mut pos = Vec::new();
+            let (mut start, mut simstart, mut tmax) = (None, None, None);
             let mut uic = false;
             for f in args {
                 match f {
                     Field::Word(w) if w.eq_ignore_ascii_case("uic") => uic = true,
-                    Field::KeyVal { .. } => {}
-                    _ => pos.push(f.raw_value()),
+                    Field::KeyVal { key, val } => match key.as_str() {
+                        "start" => start = Some(val.clone()),
+                        "simstart" => simstart = Some(val.clone()),
+                        "tmax" | "maxstep" => tmax = Some(val.clone()),
+                        _ => diags.push(Diagnostic::error(
+                            E_SYNTAX,
+                            format!("unsupported .TRAN option {key}"),
+                            origin.clone(),
+                        )),
+                    },
+                    _ => pos.push(f.as_str().to_owned()),
                 }
             }
-            if pos.len() < 2 {
+            if pos.len() < 2 || (pos.len() > 4 && !pos.len().is_multiple_of(2)) {
                 diags.push(Diagnostic::error(
                     E_SYNTAX,
-                    ".TRAN requires at least <tstep> and <tstop>",
+                    "expected .TRAN step stop [step stop ...]",
                     origin.clone(),
                 ));
                 return None;
             }
+            if pos.len() == 3 {
+                start = pos.pop();
+            }
+            let segments = pos[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|ab| (ab[0].clone(), ab[1].clone()))
+                .collect();
             Some(StmtKind::Tran(TranCmd {
                 tstep: pos[0].clone(),
                 tstop: pos[1].clone(),
-                tstart: pos.get(2).cloned(),
-                tmax: pos.get(3).cloned(),
+                tstart: start,
+                tmax,
+                simstart,
+                segments,
                 uic,
             }))
         }
@@ -509,8 +650,18 @@ fn parse_dot_cmd(
                 return None;
             }
             let name = args[0].as_str().to_string();
-            let model_type = args[1].as_str().to_ascii_lowercase();
+            let model = args[1].as_str();
             let mut params = Vec::new();
+            // The lexer keeps D(IS=...) together as a call-like token.
+            let model_type = if let Some((kind, body)) = model.split_once('(') {
+                let fields = tokenize_fields(body.strip_suffix(')').unwrap_or(body))
+                    .map_err(|e| diags.push(Diagnostic::error(E_SYNTAX, e, origin.clone())))
+                    .ok()?;
+                params = split_pos_and_kv(&fields).1;
+                kind.to_ascii_lowercase()
+            } else {
+                model.to_ascii_lowercase()
+            };
             for f in &args[2..] {
                 match f {
                     Field::KeyVal { key, val } => params.push((key.clone(), val.clone())),
@@ -596,17 +747,28 @@ fn parse_dot_cmd(
             Some(StmtKind::Print(PrintCmd { analysis, items }))
         }
         ".measure" | ".meas" => {
-            if args.len() < 2 {
+            let (analysis, rest) = split_optional_analysis(args);
+            if rest.len() < 2 {
                 diags.push(Diagnostic::error(
                     E_SYNTAX,
-                    ".MEASURE requires analysis type and measurement name",
+                    ".MEASURE requires a measurement name and operation",
                     origin.clone(),
                 ));
                 return None;
             }
-            let analysis = args[0].as_str().to_ascii_lowercase();
-            let name = args[1].as_str().to_string();
-            let raw_args = args[2..].iter().map(Field::raw_value).collect();
+            let analysis = analysis.unwrap_or_default();
+            let name = rest[0].as_str().to_string();
+            let mut raw_args: Vec<_> = rest[1..].iter().map(Field::raw_value).collect();
+            // Tokenization keeps DERIV('v(n)') together, unlike DERIV ('v(n)').
+            if let Some(pos) = raw_args[0].find('(')
+                && matches!(
+                    raw_args[0][..pos].to_ascii_lowercase().as_str(),
+                    "deriv" | "derivative"
+                )
+            {
+                let signal = raw_args[0].split_off(pos);
+                raw_args.insert(1, signal);
+            }
             Some(StmtKind::Measure(MeasureCmd {
                 analysis,
                 name,
@@ -617,11 +779,17 @@ fn parse_dot_cmd(
             args.iter().map(|f| f.as_str().to_string()).collect(),
         )),
         ".temp" => {
-            let val = args
-                .first()
-                .map(Field::raw_value)
-                .unwrap_or_else(|| "25".to_string());
-            Some(StmtKind::Temp(val))
+            if args.is_empty() {
+                diags.push(Diagnostic::error(
+                    E_SYNTAX,
+                    ".TEMP needs a temperature",
+                    origin.clone(),
+                ));
+                return None;
+            }
+            Some(StmtKind::Temp(
+                args.iter().map(|f| f.as_str().to_owned()).collect(),
+            ))
         }
         ".ic" | ".nodeset" => {
             let mut pairs = Vec::new();
@@ -801,6 +969,18 @@ fn parse_probe_cmd(
                 {
                     let func = &lower[..lp];
                     let inner = &w[lp + 1..w.len() - 1];
+                    if func == "par" {
+                        items.push(ProbeItemAst::ParExpr {
+                            alias: w.clone(),
+                            expr: inner.trim().trim_matches(['\'', '"']).to_owned(),
+                            raw: w.clone(),
+                        });
+                        continue;
+                    }
+                    if func == "p" || inner.contains('*') {
+                        items.push(ProbeItemAst::Pattern(lower));
+                        continue;
+                    }
                     match func {
                         "v" | "vm" | "vdb" | "vp" | "vr" | "vi" => {
                             let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
@@ -894,6 +1074,100 @@ fn split_pos_and_kv(fields: &[Field]) -> (Vec<&Field>, Vec<(String, String)>) {
     (pos, kv)
 }
 
+fn controlled_expr(kind: char, fields: &[Field]) -> Option<String> {
+    let first = fields.first()?;
+    let clean = |s: &str| s.trim_matches(['\'', '"', '{', '}']).to_owned();
+    if let Field::KeyVal { key, val } = first
+        && key != "table"
+    {
+        return Some(clean(val));
+    }
+    let k = first.as_str().to_ascii_lowercase();
+    if k == "value" {
+        return Some(clean(fields.get(1)?.as_str()));
+    }
+    if k == "table" || matches!(first,Field::KeyVal{key,..} if key=="table") {
+        let skip = usize::from(k == "table");
+        let input = clean(fields.get(skip)?.as_str());
+        let mut values = Vec::new();
+        for f in &fields[skip + 1..] {
+            if f.as_str() == "=" {
+                continue;
+            }
+            values.extend(
+                tokenize_fields(f.as_str())
+                    .ok()?
+                    .iter()
+                    .map(|v| clean(v.as_str())),
+            );
+        }
+        if values.len() < 4 || !values.len().is_multiple_of(2) {
+            return None;
+        }
+        return Some(format!("table({input},{})", values.join(",")));
+    }
+    let (n, skip) = if k == "poly" {
+        (fields.get(1)?.as_str().parse::<usize>().ok()?, 2)
+    } else {
+        (
+            k.strip_prefix("poly(")?
+                .strip_suffix(')')?
+                .parse::<usize>()
+                .ok()?,
+            1,
+        )
+    };
+    let mut raw = Vec::new();
+    for f in &fields[skip..] {
+        if let Field::Paren(p) = f {
+            raw.extend(
+                tokenize_fields(p)
+                    .ok()?
+                    .iter()
+                    .map(|x| x.as_str().to_owned()),
+            );
+        } else {
+            raw.push(clean(f.as_str()));
+        }
+    }
+    let width = if matches!(kind, 'E' | 'G') { 2 } else { 1 };
+    if n == 0 || n > raw.len() / width {
+        return None;
+    }
+    let (controls, coeffs) = raw.split_at(n * width);
+    if coeffs.is_empty() {
+        return None;
+    }
+    let vars: Vec<_> = controls
+        .chunks_exact(width)
+        .map(|p| {
+            if width == 2 {
+                format!("v({},{})", p[0], p[1])
+            } else {
+                format!("i({})", p[0])
+            }
+        })
+        .collect();
+    // SPICE orders monomials by total degree, then by nondecreasing variable indices.
+    let mut indices = Vec::<usize>::new();
+    let mut terms = Vec::new();
+    for c in coeffs {
+        let mut term = format!("({c})");
+        for &i in &indices {
+            term.push('*');
+            term.push_str(&vars[i]);
+        }
+        terms.push(term);
+        if let Some(i) = indices.iter().rposition(|v| *v + 1 < n) {
+            let next = indices[i] + 1;
+            indices[i..].fill(next);
+        } else {
+            indices = vec![0; indices.len() + 1];
+        }
+    }
+    Some(terms.join("+"))
+}
+
 fn parse_element(
     name: &str,
     args: &[Field],
@@ -901,9 +1175,51 @@ fn parse_element(
     diags: &mut Vec<Diagnostic>,
 ) -> Option<ElementCard> {
     let first = name.chars().next()?.to_ascii_uppercase();
+    if matches!(first, 'E' | 'F' | 'G' | 'H') && args.len() >= 3 {
+        let special = match &args[2] {
+            Field::KeyVal { key, .. } => {
+                matches!(key.as_str(), "value" | "vol" | "cur" | "v" | "i" | "table")
+            }
+            f => {
+                let k = f.as_str().to_ascii_lowercase();
+                k.starts_with("poly(") || matches!(k.as_str(), "table" | "value" | "poly")
+            }
+        };
+        if special {
+            let expr = controlled_expr(first, &args[2..]).or_else(|| {
+                diags.push(Diagnostic::error(
+                    E_SYNTAX,
+                    format!("malformed controlled source {name}"),
+                    origin.clone(),
+                ));
+                None
+            })?;
+            return Some(ElementCard {
+                name: name.to_string(),
+                kind: ElementKind::Behavioral {
+                    n_pos: args[0].as_str().into(),
+                    n_neg: args[1].as_str().into(),
+                    voltage: matches!(first, 'E' | 'H'),
+                    expr,
+                },
+            });
+        }
+    }
     let kind = match first {
-        'R' | 'C' | 'L' => {
+        'D' | 'Q' | 'M' => {
             let (pos, params) = split_pos_and_kv(args);
+            ElementKind::Semiconductor {
+                fields: pos.iter().map(|p| p.as_str().to_owned()).collect(),
+                params,
+            }
+        }
+        'R' | 'C' | 'L' => {
+            let (pos, mut params) = split_pos_and_kv(args);
+            if first == 'R' {
+                for (field, key) in pos.iter().skip(3).zip(["tc1", "tc2"]) {
+                    params.push((key.into(), field.as_str().to_owned()));
+                }
+            }
             let kw_value = if pos.len() < 3 {
                 let target_keys: &[&str] = match first {
                     'R' => &["r", "resistance"],
@@ -1125,6 +1441,7 @@ fn parse_element(
                 && let Some((_, expr)) = params.iter().find(|(k, _)| k == "v" || k == "i")
             {
                 ElementKind::Behavioral {
+                    voltage: params.iter().any(|(key, _)| key == "v"),
                     n_pos: pos[0].as_str().to_string(),
                     n_neg: pos[1].as_str().to_string(),
                     expr: expr.clone(),
@@ -1410,7 +1727,20 @@ fn parse_waveform_at(
     let mut end = 0;
     while end < after.len() {
         if let Field::KeyVal { key, .. } = &after[end]
-            && !matches!(key.as_str(), "rout" | "r" | "rb")
+            && !matches!(
+                key.as_str(),
+                "rout"
+                    | "r"
+                    | "rb"
+                    | "file"
+                    | "td"
+                    | "period"
+                    | "per"
+                    | "rstop"
+                    | "stopvalue"
+                    | "cycles"
+                    | "ncycles"
+            )
         {
             break;
         }
@@ -1431,6 +1761,9 @@ fn parse_waveform_fields(
     match kw {
         "pulse" => {
             let (pos, kv) = split_pos_and_kv(fields);
+            if let Some(n) = pos.get(7) {
+                extra_kv.push(("cycles".into(), n.as_str().to_string()));
+            }
             extra_kv.extend(kv);
             if pos.len() < 2 {
                 diags.push(Diagnostic::error(
@@ -1455,12 +1788,20 @@ fn parse_waveform_fields(
             ))
         }
         "pwl" => {
-            let (pos, kv) = split_pos_and_kv(fields);
+            let (mut pos, kv) = split_pos_and_kv(fields);
             extra_kv.extend(kv);
-            if pos.len() < 2 || pos.len() % 2 != 0 {
+            if pos
+                .last()
+                .is_some_and(|p| p.as_str().eq_ignore_ascii_case("r"))
+            {
+                pos.pop();
+                extra_kv.push(("r".into(), "0".into()));
+            }
+            if pos.len() % 2 != 0 || (pos.is_empty() && !extra_kv.iter().any(|(k, _)| k == "file"))
+            {
                 diags.push(Diagnostic::error(
                     E_BAD_WAVEFORM,
-                    "PWL requires pairs of (time, value)",
+                    "PWL requires time/value pairs or FILE=",
                     origin.clone(),
                 ));
                 return None;
@@ -1475,6 +1816,9 @@ fn parse_waveform_fields(
         }
         "sin" => {
             let (pos, kv) = split_pos_and_kv(fields);
+            if let Some(n) = pos.get(6) {
+                extra_kv.push(("cycles".into(), n.as_str().to_string()));
+            }
             extra_kv.extend(kv);
             if pos.len() < 3 {
                 diags.push(Diagnostic::error(

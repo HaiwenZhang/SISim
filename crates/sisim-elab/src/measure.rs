@@ -2,13 +2,13 @@
 // Copyright 2026 The SISim Authors
 
 use sisim_ir::{
-    AcPart, Device, MeasureDomain, MeasureOp, MeasureSpec, NodeTable, PrintSpec, ProbeExpr,
+    AcPart, Device, MeasureDomain, MeasureOp, MeasureSpec, NodeId, NodeTable, PrintSpec, ProbeExpr,
     ProbeSpec, WhenRhs,
 };
 use sisim_netlist::{MeasureCmd, PrintCmd};
 use sisim_source::code::W_OPTION_IGNORED;
 use sisim_source::{Diagnostic, Origin};
-use sisim_wave::{EdgeCount, EdgeDir, EdgeSpec, StatKind};
+use sisim_wave::{EdgeCount, EdgeDir, EdgeSpec, JitterKind, StatKind};
 
 use crate::params::ParamScope;
 
@@ -17,9 +17,86 @@ pub fn parse_domain(s: Option<&str>, fallback: MeasureDomain) -> MeasureDomain {
         Some("tran") => MeasureDomain::Tran,
         Some("ac") => MeasureDomain::Ac,
         Some("stateye") => MeasureDomain::StatEye,
-        Some("op" | "dc") => MeasureDomain::Op,
+        Some("op") => MeasureDomain::Op,
+        Some("dc") => MeasureDomain::Dc,
         _ => fallback,
     }
+}
+
+fn matches_pattern(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(rest) = name.strip_prefix(parts.next().unwrap()) else {
+        return false;
+    };
+    let Some(end) = parts.next_back() else {
+        return rest.is_empty();
+    };
+    let Some(mut middle) = rest.strip_suffix(end) else {
+        return false;
+    };
+    for part in parts {
+        let Some((_, suffix)) = middle.split_once(part) else {
+            return false;
+        };
+        middle = suffix;
+    }
+    true
+}
+
+/// Expand a single-node or device selector against flattened instance names.
+pub fn expand_output(
+    raw: &str,
+    is_ac: bool,
+    nodes: &NodeTable,
+    devices: &[Device],
+    probes: &mut Vec<ProbeSpec>,
+    origin: &Origin,
+) -> Vec<usize> {
+    if !raw.contains('*') || raw.to_ascii_lowercase().starts_with("par(") {
+        return intern_probe_token(raw, is_ac, nodes, devices, probes, origin)
+            .into_iter()
+            .collect();
+    }
+    let lower = raw.to_ascii_lowercase();
+    let Some((func, pattern)) = lower.strip_suffix(')').and_then(|v| v.split_once('(')) else {
+        return vec![];
+    };
+    // Reuse the probe parser with one candidate at a time, avoiding a full
+    // device/probe scan for every match in large wildcard selections.
+    let mut existing: std::collections::HashMap<_, _> = probes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.label.clone(), i))
+        .collect();
+    let mut out = Vec::new();
+    let mut candidate = Vec::with_capacity(1);
+    let mut add = |name: &str, device: Option<&Device>| {
+        if !matches_pattern(pattern.trim(), name) {
+            return;
+        }
+        let token = format!("{func}({name})");
+        let devices = device.map_or(&[][..], std::slice::from_ref);
+        if intern_probe_token(&token, is_ac, nodes, devices, &mut candidate, origin).is_some() {
+            let probe = candidate.pop().unwrap();
+            let index = *existing.entry(probe.label.clone()).or_insert_with(|| {
+                probes.push(probe);
+                probes.len() - 1
+            });
+            out.push(index);
+        }
+    };
+    if func.starts_with('v') {
+        for i in 1..nodes.num_nodes() {
+            add(nodes.name(NodeId(i as u32)), None);
+        }
+    } else {
+        for device in devices {
+            if device.output_pair().is_some() {
+                add(&device.name, Some(device));
+            }
+        }
+    }
+    out
 }
 
 /// Parse a probe token such as `v(out)`, `v(a,b)`, `vdb(out)`, `vp(out)`, `i(v1)`
@@ -88,6 +165,17 @@ pub fn intern_probe_token(
                 ProbeExpr::NodeVoltage(np)
             };
             (lbl, expr)
+        }
+        "p" => {
+            let device = inner.trim().to_ascii_lowercase();
+            let (pos, neg) = devices
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(&device))?
+                .output_pair()?;
+            (
+                format!("p({device})"),
+                ProbeExpr::Power { device, pos, neg },
+            )
         }
         "i" | "im" | "idb" | "ip" | "ir" | "ii" => {
             let dev_lower = inner.trim().to_ascii_lowercase();
@@ -284,26 +372,99 @@ pub fn elaborate_measure(
         });
     }
 
-    // 4. `.MEASURE <dom> <name> FIND <sig> AT=<val>` OR `FIND <sig> WHEN ...`
-    if first_kw == "find" && args.len() >= 3 {
-        let find_probe = intern_probe_token(&args[1], is_ac, nodes, devices, probes, origin)?;
-        if let Some((k, v)) = split_kv(&args[2])
-            && k.eq_ignore_ascii_case("at")
-        {
-            let at = eval_strip_quotes(v, scope, origin, diags)?;
-            return Some(MeasureSpec {
-                name: cmd.name.to_ascii_lowercase(),
-                domain,
-                op: MeasureOp::FindAt {
-                    probe: find_probe,
-                    at,
-                },
-                origin: origin.clone(),
-            });
+    let spec = |op| MeasureSpec {
+        name: cmd.name.to_ascii_lowercase(),
+        domain,
+        op,
+        origin: origin.clone(),
+    };
+    let mut from = None;
+    let mut to = None;
+    for (key, value) in args.iter().skip(1).filter_map(|s| split_kv(s)) {
+        match key.to_ascii_lowercase().as_str() {
+            "from" => from = Some(eval_strip_quotes(value, scope, origin, diags)?),
+            "to" => to = Some(eval_strip_quotes(value, scope, origin, diags)?),
+            _ => {}
         }
-        if args[2].eq_ignore_ascii_case("when") {
-            let (lhs_probe, rhs, edge) = parse_when_clause(
-                &args[3..],
+    }
+    if first_kw == "ppjitter" {
+        let mut val = None;
+        let mut dir = EdgeDir::Rise;
+        let mut ref_freq = None;
+        let mut edge_jitter = false;
+        if domain != MeasureDomain::Tran || default_domain != MeasureDomain::Tran {
+            return None;
+        }
+        let probe = intern_probe_token(args.get(1)?, false, nodes, devices, probes, origin)?;
+        for tok in &args[2..] {
+            let (k, v) = split_kv(tok)?;
+            match k.to_ascii_lowercase().as_str() {
+                "val" => val = Some(eval_strip_quotes(v, scope, origin, diags)?),
+                "edge" => {
+                    dir = match v.to_ascii_lowercase().as_str() {
+                        "rise" => EdgeDir::Rise,
+                        "fall" => EdgeDir::Fall,
+                        "cross" => EdgeDir::Cross,
+                        _ => return None,
+                    }
+                }
+                "type" => {
+                    edge_jitter = match v.to_ascii_lowercase().as_str() {
+                        "period" => false,
+                        "edge" => true,
+                        _ => return None,
+                    }
+                }
+                "ref_freq" => {
+                    let freq = eval_strip_quotes(v, scope, origin, diags)?;
+                    if !freq.is_finite() || freq <= 0.0 {
+                        return None;
+                    }
+                    ref_freq = Some(freq);
+                }
+                "from" | "to" => {}
+                _ => return None,
+            }
+        }
+        let edge = EdgeSpec {
+            dir,
+            td: from.unwrap_or(0.0),
+            to,
+            ..EdgeSpec::default()
+        };
+        let kind = if edge_jitter {
+            JitterKind::Edge { ref_freq }
+        } else {
+            JitterKind::Period
+        };
+        return Some(spec(MeasureOp::PpJitter {
+            probe,
+            val: val?,
+            edge,
+            kind,
+        }));
+    }
+
+    // FIND and DERIV share the same AT and WHEN selectors.
+    let derivative = matches!(first_kw.as_str(), "deriv" | "derivative");
+    if derivative || first_kw == "find" || first_kw == "when" {
+        let find_probe = if first_kw == "when" {
+            None
+        } else {
+            let raw = args.get(1)?.trim();
+            let signal = raw
+                .strip_prefix('(')
+                .and_then(|v| v.strip_suffix(')'))
+                .unwrap_or(raw)
+                .trim()
+                .trim_matches(['\'', '"']);
+            Some(intern_probe_token(
+                signal, is_ac, nodes, devices, probes, origin,
+            )?)
+        };
+        if let Some(pos) = args.iter().position(|s| s.eq_ignore_ascii_case("when")) {
+            let (lhs_probe, rhs, mut edge) = parse_when_clause(
+                &args[pos + 1..],
                 is_ac,
                 scope,
                 nodes,
@@ -312,43 +473,34 @@ pub fn elaborate_measure(
                 origin,
                 diags,
             )?;
-            return Some(MeasureSpec {
-                name: cmd.name.to_ascii_lowercase(),
-                domain,
-                op: MeasureOp::When {
-                    find_probe: Some(find_probe),
-                    lhs_probe,
-                    rhs,
-                    edge,
-                },
-                origin: origin.clone(),
-            });
-        }
-    }
-
-    // 5. `.MEASURE <dom> <name> WHEN <sig>=<val|sig2> [TD=...] [RISE/FALL/CROSS=...]`
-    if first_kw == "when" {
-        let (lhs_probe, rhs, edge) = parse_when_clause(
-            &args[1..],
-            is_ac,
-            scope,
-            nodes,
-            devices,
-            probes,
-            origin,
-            diags,
-        )?;
-        return Some(MeasureSpec {
-            name: cmd.name.to_ascii_lowercase(),
-            domain,
-            op: MeasureOp::When {
-                find_probe: None,
+            if let Some(start) = from {
+                edge.td = edge.td.max(start);
+            }
+            edge.to = to;
+            edge.reverse = args[pos + 1..]
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("reverse"));
+            return Some(spec(MeasureOp::When {
+                derivative,
+                find_probe,
                 lhs_probe,
                 rhs,
                 edge,
-            },
-            origin: origin.clone(),
-        });
+            }));
+        }
+        let (_, v) = args
+            .iter()
+            .skip(2)
+            .filter_map(|s| split_kv(s))
+            .find(|(k, _)| k.eq_ignore_ascii_case("at"))?;
+        let at = eval_strip_quotes(v, scope, origin, diags)?;
+        return Some(spec(MeasureOp::FindAt {
+            probe: find_probe?,
+            derivative,
+            at,
+            from,
+            to,
+        }));
     }
 
     // 6. `.MEASURE <dom> <name> (MAX|MIN|PP|AVG|RMS|INTEG) <sig> [FROM=...] [TO=...]`
@@ -365,17 +517,6 @@ pub fn elaborate_measure(
         && args.len() >= 2
     {
         let probe = intern_probe_token(&args[1], is_ac, nodes, devices, probes, origin)?;
-        let mut from = None;
-        let mut to = None;
-        for tok in args.iter().skip(2) {
-            if let Some((k, v)) = split_kv(tok) {
-                if k.eq_ignore_ascii_case("from") {
-                    from = eval_strip_quotes(v, scope, origin, diags);
-                } else if k.eq_ignore_ascii_case("to") {
-                    to = eval_strip_quotes(v, scope, origin, diags);
-                }
-            }
-        }
         return Some(MeasureSpec {
             name: cmd.name.to_ascii_lowercase(),
             domain,
@@ -499,15 +640,24 @@ pub fn elaborate_print(
     devices: &[Device],
     probes: &mut Vec<ProbeSpec>,
     origin: &Origin,
+    diags: &mut Vec<Diagnostic>,
 ) -> PrintSpec {
     let domain = parse_domain(cmd.analysis.as_deref(), default_domain);
     let is_ac = domain == MeasureDomain::Ac;
     let mut probe_indices = Vec::new();
     if domain != MeasureDomain::StatEye {
         for item in &cmd.items {
-            if let Some(idx) = intern_probe_token(item, is_ac, nodes, devices, probes, origin) {
-                probe_indices.push(idx);
+            let indices = expand_output(item, is_ac, nodes, devices, probes, origin);
+            if indices.is_empty()
+                && (item.contains('*') || item.to_ascii_lowercase().starts_with("p("))
+            {
+                diags.push(Diagnostic::error(
+                    sisim_source::code::E_SYNTAX,
+                    format!("no supported output matches '{item}'"),
+                    origin.clone(),
+                ));
             }
+            probe_indices.extend(indices);
         }
     }
     PrintSpec {

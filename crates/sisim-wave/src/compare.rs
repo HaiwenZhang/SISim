@@ -20,18 +20,18 @@ pub fn canonical_signal_name(name: &str) -> String {
     }
 }
 
-/// Linearly interpolate `y(t)` on a strictly increasing time grid `ts`.
+/// Linearly interpolate `y(t)` on a strictly monotonic grid `ts`.
 pub fn interpolate_at(ts: &[f64], ys: &[f64], t: f64) -> Option<f64> {
     if ts.is_empty() || ts.len() != ys.len() {
         return None;
     }
-    if t <= ts[0] {
-        return Some(ys[0]);
-    }
-    if t >= *ts.last().unwrap() {
-        return Some(*ys.last().unwrap());
-    }
-    let idx = ts.partition_point(|&x| x < t);
+    let last = *ts.last()?;
+    let t = t.clamp(ts[0].min(last), ts[0].max(last));
+    let idx = if ts[0] <= last {
+        ts.partition_point(|&x| x < t)
+    } else {
+        ts.partition_point(|&x| x > t)
+    };
     if idx == 0 || ts[idx] == t {
         return Some(ys[idx]);
     }
@@ -146,13 +146,14 @@ pub fn compare_waveforms(
         matched
     };
 
-    let t_min = reference.time[0].max(actual.time[0]);
-    let t_max = reference
-        .time
-        .last()
-        .copied()
-        .unwrap()
-        .min(actual.time.last().copied().unwrap());
+    let bounds = |axis: &[f64]| {
+        let (a, b) = (axis[0], axis[axis.len() - 1]);
+        (a.min(b), a.max(b))
+    };
+    let (rmin, rmax) = bounds(&reference.time);
+    let (amin, amax) = bounds(&actual.time);
+    let t_min = rmin.max(amin);
+    let t_max = rmax.min(amax);
     if t_max < t_min {
         return Err("waveforms have no overlapping time interval".into());
     }

@@ -18,8 +18,8 @@ pub use compare::{
 pub use csv::CsvSink;
 pub use header::{ColumnInfo, ColumnKind, RunStatus, WaveHeader};
 pub use measure::{
-    EdgeCount, EdgeDir, EdgeSpec, MeasureRecord, StatKind, eval_at, eval_stat, find_crossing,
-    find_signal_crossing, format_mt0, format_print_table,
+    EdgeCount, EdgeDir, EdgeSpec, JitterKind, MeasureRecord, StatKind, derivative_at, eval_at,
+    eval_stat, find_crossing, find_signal_crossing, format_mt0, format_print_table, pp_jitter,
 };
 pub use memory::{MemorySink, Waveforms};
 pub use raw::{RawPlot, RawSink, read_raw_file};

@@ -16,6 +16,7 @@ pub struct Options {
     pub gmin: f64,
     pub gshunt: f64,
     pub temp_c: f64,
+    pub tnom_c: f64,
     pub method: IntegrationMethod,
     pub redefsub: bool,
     pub post_binary: bool,
@@ -31,6 +32,7 @@ impl Default for Options {
             gmin: 1e-12,
             gshunt: 0.0,
             temp_c: 25.0,
+            tnom_c: 25.0,
             method: IntegrationMethod::Trap,
             redefsub: false,
             post_binary: true,
@@ -41,6 +43,9 @@ impl Default for Options {
 
 #[derive(Debug, Clone)]
 pub struct TranAnalysis {
+    pub simstart: f64,
+    /// (end time, maximum step) for each HSPICE interval.
+    pub segments: Vec<(f64, f64)>,
     pub tstep: f64,
     pub tstop: f64,
     pub tstart: f64,
@@ -159,7 +164,32 @@ pub struct StatEyeConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct DcAnalysis {
+    pub source: String,
+    pub start: f64,
+    pub stop: f64,
+    pub step: f64,
+    pub points: usize,
+}
+
+impl DcAnalysis {
+    pub fn value(&self, i: usize) -> f64 {
+        let v = self.step.mul_add(i as f64, self.start);
+        // Snap a reachable endpoint without adding an extra partial step.
+        if i + 1 == self.points
+            && i > 0
+            && (v - self.stop).abs() <= 8.0 * f64::EPSILON * self.start.abs().max(self.stop.abs())
+        {
+            self.stop
+        } else {
+            v
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Analysis {
+    Dc(DcAnalysis),
     Op,
     Tran(TranAnalysis),
     Ac(AcAnalysis),

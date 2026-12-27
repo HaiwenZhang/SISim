@@ -3,12 +3,15 @@
 
 pub mod ac;
 pub mod ami_client;
+mod basic;
+mod behavior;
 pub mod circuit;
 pub mod foster;
 pub mod ibis_buffer;
 pub mod linalg;
 pub mod op;
 pub mod parallel;
+mod report;
 pub mod sparam;
 pub mod stateye;
 pub mod tline_ideal;
@@ -51,6 +54,13 @@ impl NativeBackend {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DcTarget {
+    Parameter,
+    Voltage(usize),
+    Current(usize),
+}
+
 impl Backend for NativeBackend {
     fn name(&self) -> &'static str {
         "rust"
@@ -78,18 +88,40 @@ impl Backend for NativeBackend {
             let mut solver = LinearSolver::new(solver_kind);
 
             match &job.analysis {
-                Analysis::Op => {
+                Analysis::Op | Analysis::Dc(_) => {
                     let t0 = std::time::Instant::now();
-                    let op = solve_op(
-                        &mut circuit,
-                        &mut solver,
-                        &job.options,
-                        true,
-                        &job.analysis_origin,
-                    )?;
                     let columns = job.probes.iter().map(|p| p.column_info()).collect();
                     let mut header = WaveHeader::new(job.title.clone(), columns);
-                    header.plotname = "Operating Point".to_string();
+                    let sweep = if let Analysis::Dc(dc) = &job.analysis {
+                        header.plotname = "DC transfer characteristic".into();
+                        header.sweep_name = dc.source.clone();
+                        let target = if !job.param_points.is_empty() {
+                            header.sweep_kind = sisim_wave::ColumnKind::Other;
+                            DcTarget::Parameter
+                        } else if let Some(i) = circuit
+                            .vsources
+                            .iter()
+                            .position(|v| v.name.eq_ignore_ascii_case(&dc.source))
+                        {
+                            header.sweep_kind = sisim_wave::ColumnKind::Voltage;
+                            DcTarget::Voltage(i)
+                        } else if let Some(&circuit::CurrentIndex::Source(i)) =
+                            circuit.current_index.get(&dc.source)
+                        {
+                            header.sweep_kind = sisim_wave::ColumnKind::Current;
+                            DcTarget::Current(i)
+                        } else {
+                            return Err(vec![Diagnostic::error(
+                                sisim_source::code::E_UNDEF_ELEMENT,
+                                format!("unknown .DC source '{}'", dc.source),
+                                job.analysis_origin.clone(),
+                            )]);
+                        };
+                        Some((dc, target))
+                    } else {
+                        header.plotname = "Operating Point".into();
+                        None
+                    };
                     header.job_label = job.label.clone();
                     sink.begin(&header).map_err(|e| {
                         vec![Diagnostic::error(
@@ -99,15 +131,85 @@ impl Backend for NativeBackend {
                         )]
                     })?;
                     let mut vals = vec![0.0_f64; job.probes.len()];
-                    circuit.eval_probes(&job.probes, &op.sol, &mut vals);
-                    sink.push(0.0, &vals).map_err(|e| {
-                        let _ = sink.finish(RunStatus::Failed);
-                        vec![Diagnostic::error(
-                            E_IO_ERROR,
-                            format!("failed to write OP values: {e}"),
-                            job.analysis_origin.clone(),
-                        )]
-                    })?;
+                    let points = sweep.map_or(1, |(dc, _)| dc.points);
+                    let mut extra_outputs = Vec::new();
+                    let mut iterations = 0;
+                    for i in 0..points {
+                        let mut x = 0.0;
+                        if let Some((dc, target)) = sweep {
+                            x = dc.value(i);
+                            if matches!(target, DcTarget::Parameter) {
+                                let (point, variant) = &job.param_points[i];
+                                x = *point;
+                                circuit = EngineCircuit::compile(variant)?;
+                                solver = LinearSolver::new(solver_kind);
+                                let op = solve_op(
+                                    &mut circuit,
+                                    &mut solver,
+                                    &variant.options,
+                                    true,
+                                    &variant.analysis_origin,
+                                )?;
+                                iterations += op.iterations;
+                                circuit.eval_probes(0., &variant.probes, &op.sol, &mut vals);
+                                sink.push(x, &vals).map_err(|e| {
+                                    vec![Diagnostic::error(
+                                        E_IO_ERROR,
+                                        e.to_string(),
+                                        job.analysis_origin.clone(),
+                                    )]
+                                })?;
+                                continue;
+                            }
+                            let (bias, wave) = match target {
+                                DcTarget::Parameter => unreachable!(),
+                                DcTarget::Voltage(index) => {
+                                    let src = &mut circuit.vsources[index];
+                                    (&mut src.dc, &mut src.waveform)
+                                }
+                                DcTarget::Current(index) => {
+                                    let src = &mut circuit.isources[index];
+                                    (&mut src.dc, &mut src.waveform)
+                                }
+                            };
+                            *bias = x;
+                            *wave = sisim_ir::Waveform::Dc(x);
+                        }
+                        let op = solve_op(
+                            &mut circuit,
+                            &mut solver,
+                            &job.options,
+                            true,
+                            &job.analysis_origin,
+                        )
+                        .inspect_err(|_| {
+                            let _ = sink.finish(RunStatus::Failed);
+                        })?;
+                        for device in &mut circuit.basic {
+                            device.accept(&op.sol);
+                        }
+                        iterations += op.iterations;
+                        if sweep.is_none() {
+                            extra_outputs.push(report::operating_point(job, &circuit, &op.sol));
+                            if !job.tf.is_empty() {
+                                extra_outputs.push(report::transfer(
+                                    job,
+                                    &mut circuit,
+                                    &mut solver,
+                                    &op.sol,
+                                )?);
+                            }
+                        }
+                        circuit.eval_probes(0.0, &job.probes, &op.sol, &mut vals);
+                        sink.push(x, &vals).map_err(|e| {
+                            let _ = sink.finish(RunStatus::Failed);
+                            vec![Diagnostic::error(
+                                E_IO_ERROR,
+                                format!("failed to write DC values: {e}"),
+                                job.analysis_origin.clone(),
+                            )]
+                        })?;
+                    }
                     sink.finish(RunStatus::Ok).map_err(|e| {
                         vec![Diagnostic::error(
                             E_IO_ERROR,
@@ -117,12 +219,12 @@ impl Backend for NativeBackend {
                     })?;
                     Ok(RunStats {
                         backend_name: "rust",
-                        accepted_steps: 1,
+                        accepted_steps: points,
                         rejected_steps: 0,
-                        nr_iterations: op.iterations,
+                        nr_iterations: iterations,
                         elapsed_secs: t0.elapsed().as_secs_f64(),
                         warnings: circuit.warnings,
-                        extra_outputs: Vec::new(),
+                        extra_outputs,
                         measures: Vec::new(),
                     })
                 }

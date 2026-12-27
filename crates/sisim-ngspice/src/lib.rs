@@ -36,8 +36,22 @@ impl Backend for NgspiceBackend {
 
     fn check(&self, job: &SimJob) -> Result<(), Vec<Diagnostic>> {
         let mut errs = Vec::new();
+        if !job.tf.is_empty()
+            || matches!(&job.analysis, Analysis::Tran(tr) if tr.simstart!=0. || tr.segments.len()>1)
+        {
+            errs.push(Diagnostic::error(
+                E_CAP_UNSUPPORTED,
+                "use the native backend for .TF, SIMSTART or segmented .TRAN",
+                job.analysis_origin.clone(),
+            ));
+        }
         match &job.analysis {
             Analysis::Tran(_) | Analysis::Op => {}
+            Analysis::Dc(_) => errs.push(Diagnostic::error(
+                E_CAP_UNSUPPORTED,
+                "use the native backend for .DC",
+                job.analysis_origin.clone(),
+            )),
             Analysis::Ac(_) => {
                 errs.push(Diagnostic::error(
                     E_CAP_UNSUPPORTED,
@@ -55,6 +69,13 @@ impl Backend for NgspiceBackend {
         }
         for dev in &job.circuit.devices {
             match &dev.kind {
+                DeviceKind::Behavioral { .. } | DeviceKind::Nonlinear(_) => {
+                    errs.push(Diagnostic::error(
+                        E_CAP_UNSUPPORTED,
+                        "basic nonlinear models require the native backend",
+                        dev.origin.clone(),
+                    ))
+                }
                 DeviceKind::Resistor { .. }
                 | DeviceKind::Capacitor { .. }
                 | DeviceKind::Inductor { .. }
@@ -242,6 +263,9 @@ impl Backend for NgspiceBackend {
                         }
                     }
                     Ok(ProbeEvalSource::Linear(cols, *offset))
+                }
+                ProbeExpr::Formula(_) | ProbeExpr::Power { .. } => {
+                    Err("formula and power probes require the native backend".into())
                 }
                 ProbeExpr::BranchCurrent(dev_name)
                 | ProbeExpr::AcCurrent {

@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+sisim-expr.workspace = true
 sisim-source.workspace = true
 sisim-wave.workspace = true
 sisim-touchstone.workspace = true

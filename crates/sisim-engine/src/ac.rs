@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The SISim Authors
 
+use crate::circuit::CurrentIndex;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::time::Instant;
@@ -88,8 +89,12 @@ type AcWLineEntry = (Vec<(NodeId, NodeId)>, sisim_ir::RlgcLineDev, Vec<usize>);
 type FreqSolveRes = Result<(Vec<f64>, Option<Vec<C64>>), Box<Diagnostic>>;
 
 struct AcCircuit {
+    behavior: Vec<(crate::behavior::Source, Vec<f64>)>,
+    basic: Vec<crate::basic::Linearization>,
+    charge: Vec<crate::basic::Linearization>,
     num_vars: usize,
     branch_by_name: HashMap<String, usize>,
+    current_index: HashMap<String, CurrentIndex>,
     resistors: Vec<(NodeId, NodeId, f64)>,
     capacitors: Vec<(NodeId, NodeId, f64)>,
     inductors: Vec<(NodeId, NodeId, f64, usize)>,
@@ -156,6 +161,10 @@ impl AcCircuit {
         let mut sparams = Vec::new();
         let mut wlines = Vec::new();
         let mut ports = Vec::new();
+        let mut basic = Vec::new();
+        let mut charge = Vec::new();
+        let mut behavior = Vec::new();
+        let mut current_index = HashMap::new();
         let mut branch_by_name: HashMap<String, usize> = HashMap::new();
 
         let ibis_pkg_map: HashMap<usize, (NodeId, Option<NodeId>, f64, f64, f64)> = ibis_pkg
@@ -168,12 +177,48 @@ impl AcCircuit {
 
         for (dev_idx, dev) in job.circuit.devices.iter().enumerate() {
             match &dev.kind {
+                DeviceKind::Behavioral {
+                    pos,
+                    neg,
+                    voltage,
+                    formula,
+                } => {
+                    let branch = alloc_br();
+                    branch_by_name.insert(dev.name.clone(), branch);
+                    let (slopes, _) = dc_circuit.behavior[behavior.len()].linearize(
+                        op_sol,
+                        0.,
+                        &dc_circuit.branch_by_name,
+                    );
+                    behavior.push((
+                        crate::behavior::Source {
+                            pos: *pos,
+                            neg: *neg,
+                            voltage: *voltage,
+                            branch,
+                            formula: formula.clone(),
+                        },
+                        slopes,
+                    ));
+                }
+                DeviceKind::Nonlinear(_) => {
+                    current_index.insert(
+                        dev.name.to_ascii_lowercase(),
+                        CurrentIndex::Nonlinear(basic.len()),
+                    );
+                    charge.push(dc_circuit.basic[basic.len()].charge(op_sol));
+                    basic.push(dc_circuit.basic[basic.len()].linearize(op_sol));
+                }
                 DeviceKind::Resistor { n1, n2, resistance } => {
                     let r = if resistance.abs() < 1e-12 {
                         1e-12_f64.copysign(*resistance)
                     } else {
                         *resistance
                     };
+                    current_index.insert(
+                        dev.name.to_ascii_lowercase(),
+                        CurrentIndex::Resistor(resistors.len()),
+                    );
                     resistors.push((*n1, *n2, 1.0 / r));
                 }
                 DeviceKind::Capacitor {
@@ -182,6 +227,10 @@ impl AcCircuit {
                     capacitance,
                     ..
                 } => {
+                    current_index.insert(
+                        dev.name.to_ascii_lowercase(),
+                        CurrentIndex::Capacitor(capacitors.len()),
+                    );
                     capacitors.push((*n1, *n2, *capacitance));
                 }
                 DeviceKind::Inductor {
@@ -225,6 +274,10 @@ impl AcCircuit {
                     let ph = ac
                         .map(|(m, deg)| phasor_from_mag_deg(m, deg))
                         .unwrap_or(Complex64::ZERO);
+                    current_index.insert(
+                        dev.name.to_ascii_lowercase(),
+                        CurrentIndex::Source(isources.len()),
+                    );
                     isources.push((*n_pos, *n_neg, ph));
                 }
                 DeviceKind::Vcvs {
@@ -245,6 +298,10 @@ impl AcCircuit {
                     nc_neg,
                     gm,
                 } => {
+                    current_index.insert(
+                        dev.name.to_ascii_lowercase(),
+                        CurrentIndex::Vccs(vccss.len()),
+                    );
                     vccss.push((*n_pos, *n_neg, *nc_pos, *nc_neg, *gm));
                 }
                 DeviceKind::Cccs {
@@ -253,7 +310,13 @@ impl AcCircuit {
                     vsource_name,
                     gain,
                 } => {
-                    pending_cccs.push((*n_pos, *n_neg, vsource_name.to_ascii_lowercase(), *gain));
+                    pending_cccs.push((
+                        dev.name.to_ascii_lowercase(),
+                        *n_pos,
+                        *n_neg,
+                        vsource_name.to_ascii_lowercase(),
+                        *gain,
+                    ));
                 }
                 DeviceKind::Ccvs {
                     n_pos,
@@ -393,8 +456,9 @@ impl AcCircuit {
             }
         }
         let mut cccss = Vec::new();
-        for (np, nn, vname, g) in pending_cccs {
+        for (name, np, nn, vname, g) in pending_cccs {
             if let Some(&br) = branch_by_name.get(&vname) {
+                current_index.insert(name, CurrentIndex::Cccs(cccss.len()));
                 cccss.push((np, nn, br, g));
             }
         }
@@ -410,6 +474,10 @@ impl AcCircuit {
         Self {
             num_vars: next_var,
             branch_by_name,
+            current_index,
+            basic,
+            charge,
+            behavior,
             resistors,
             capacitors,
             inductors,
@@ -440,6 +508,21 @@ impl AcCircuit {
         let mut tb: TripletBuilder<Complex64> = TripletBuilder::new(n);
         let mut rhs = vec![Complex64::ZERO; n];
 
+        for (source, slopes) in &self.behavior {
+            source.stamp(source.branch, slopes, &self.branch_by_name, &mut tb);
+        }
+        for device in &self.basic {
+            device.matrix(&mut tb);
+        }
+        for lin in &self.charge {
+            for (i, a) in lin.pins.iter().enumerate() {
+                for (j, b) in lin.pins.iter().enumerate() {
+                    if !a.is_ground() && !b.is_ground() {
+                        tb.add(a.index() - 1, b.index() - 1, jw.scale_f64(lin.jac[i][j]));
+                    }
+                }
+            }
+        }
         if self.gshunt > 0.0 {
             let g = Complex64::from_f64(self.gshunt);
             for i in 0..n {
@@ -783,13 +866,50 @@ impl AcCircuit {
         (tb.build_csc(), rhs)
     }
 
-    fn eval_probes(&self, probes: &[ProbeSpec], sol: &[Complex64], out: &mut [f64]) {
+    fn eval_probes(&self, f_hz: f64, probes: &[ProbeSpec], sol: &[Complex64], out: &mut [f64]) {
         let nv = |nid: NodeId| -> Complex64 {
             if nid.is_ground() {
                 Complex64::ZERO
             } else {
                 sol[nid.index() - 1]
             }
+        };
+        let terminal = |lin: &crate::basic::Linearization, row: usize| {
+            lin.pins
+                .iter()
+                .zip(lin.jac[row])
+                .fold(Complex64::ZERO, |sum, (&node, g)| {
+                    sum + nv(node).scale_f64(g)
+                })
+        };
+        let total = |i: usize, k: usize| {
+            terminal(&self.basic[i], k)
+                + Complex64::new(0., 2. * PI * f_hz) * terminal(&self.charge[i], k)
+        };
+        let current = |name: &str| match self.current_index.get(name) {
+            Some(&CurrentIndex::Nonlinear(i)) => total(i, 0),
+            Some(&CurrentIndex::Resistor(i)) => {
+                let (a, b, g) = self.resistors[i];
+                (nv(a) - nv(b)).scale_f64(g)
+            }
+            Some(&CurrentIndex::Capacitor(i)) => {
+                let (a, b, c) = self.capacitors[i];
+                (nv(a) - nv(b)) * Complex64::new(0.0, 2.0 * PI * f_hz * c)
+            }
+            Some(&CurrentIndex::Vccs(i)) => {
+                let (_, _, a, b, gm) = self.vccss[i];
+                (nv(a) - nv(b)).scale_f64(gm)
+            }
+            Some(&CurrentIndex::Cccs(i)) => {
+                let (_, _, br, gain) = self.cccss[i];
+                sol[br].scale_f64(gain)
+            }
+            Some(&CurrentIndex::Source(i)) => self.isources[i].2,
+            None => self
+                .branch_by_name
+                .get(name)
+                .map(|&br| sol[br])
+                .unwrap_or(Complex64::ZERO),
         };
         for (idx, p) in probes.iter().enumerate() {
             out[idx] = match &p.expr {
@@ -802,11 +922,24 @@ impl AcCircuit {
                     }
                     sum.abs()
                 }
-                ProbeExpr::BranchCurrent(name) => self
-                    .branch_by_name
-                    .get(&name.to_ascii_lowercase())
-                    .map(|&br| sol[br].abs())
-                    .unwrap_or(0.0),
+                ProbeExpr::Formula(f) => {
+                    f.evaluate(&f.sample(f_hz, |a, b| (nv(a) - nv(b)).abs(), |s| current(s).abs()))
+                }
+                ProbeExpr::BranchCurrent(name) => current(name).abs(),
+                ProbeExpr::Power { device, pos, neg } => {
+                    // Average power for peak-amplitude phasors.
+                    if let Some(&CurrentIndex::Nonlinear(i)) = self.current_index.get(device) {
+                        let lin = &self.basic[i];
+                        0.5 * lin
+                            .pins
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &n)| (nv(n) * total(i, k).conj()).re)
+                            .sum::<f64>()
+                    } else {
+                        0.5 * ((nv(*pos) - nv(*neg)) * current(device).conj()).re
+                    }
+                }
                 ProbeExpr::AcVoltage { pos, neg, part } => {
                     let v = match neg {
                         Some(nn) => nv(*pos) - nv(*nn),
@@ -814,14 +947,7 @@ impl AcCircuit {
                     };
                     eval_ac_part(v, *part)
                 }
-                ProbeExpr::AcCurrent { device, part } => {
-                    let i_val = self
-                        .branch_by_name
-                        .get(&device.to_ascii_lowercase())
-                        .map(|&br| sol[br])
-                        .unwrap_or(Complex64::ZERO);
-                    eval_ac_part(i_val, *part)
-                }
+                ProbeExpr::AcCurrent { device, part } => eval_ac_part(current(device), *part),
             };
         }
     }
@@ -920,7 +1046,7 @@ pub fn run_ac(
                     job.analysis_origin.clone(),
                 ))
             })?;
-            ac_ckt.eval_probes(&job.probes, &sol, &mut probe_vals);
+            ac_ckt.eval_probes(f_hz, &job.probes, &sol, &mut probe_vals);
             Ok((probe_vals, None))
         } else {
             // `.LIN`: extract exact P x P S-matrix by solving P unit wave excitations
@@ -962,7 +1088,7 @@ pub fn run_ac(
                 // Also evaluate AC probes if requested alongside `.LIN`
                 let (_, ac_rhs) = ac_ckt.assemble(f_hz, false);
                 solver.solve(&ac_rhs, &mut sol).ok();
-                ac_ckt.eval_probes(&job.probes, &sol, &mut probe_vals);
+                ac_ckt.eval_probes(f_hz, &job.probes, &sol, &mut probe_vals);
             }
             Ok((probe_vals, Some(s_mat)))
         }

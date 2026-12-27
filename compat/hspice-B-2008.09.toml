@@ -3,7 +3,7 @@
 
 [meta]
 target_hspice_version = "B-2008.09"
-updated = "2026-12-26"
+updated = "2026-12-27"
 
 [[items]]
 id = "lex.title"
@@ -96,6 +96,69 @@ exec = "done"
 verified = "done"
 
 [[items]]
+id = "elem.diode"
+category = "devices"
+description = "Native D exponential diode with IS, N, RS, AREA, BV, IBV, CJO and TT"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"
+
+[[items]]
+id = "elem.mos1"
+category = "devices"
+description = "Native LEVEL=1 NMOS/PMOS channel with body effect, channel-length modulation, body diodes, RS/RD and CGSO/CGDO"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"
+
+[[items]]
+id = "elem.bjt"
+category = "devices"
+description = "Native NPN/PNP transport, forward/reverse gain, Early effect, CJE/CJC, TF and RB/RC/RE"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"
+
+[[items]]
+id = "elem.switch"
+category = "devices"
+description = "SW and CSW switches with hysteresis, crossing interpolation and optional SMOOTH"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"
+
+[[items]]
+id = "analysis.temp"
+category = "analysis"
+description = ".TEMP list, .OPTION TNOM and RLC TC/TC1, TC2, DTEMP, SCALE"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"
+
+[[items]]
+id = "output.power"
+category = "output"
+description = "Signed P(device) for native basic electrical elements, AC peak phasor convention"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"
+
+[[items]]
+id = "output.wildcards"
+category = "output"
+description = "Single-node and basic device * patterns in .PRINT and .PROBE"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"
+
+[[items]]
 id = "elem.mutual"
 category = "devices"
 description = "K mutual inductance coupling"
@@ -107,7 +170,7 @@ verified = "done"
 [[items]]
 id = "elem.sources"
 category = "devices"
-description = "V and I independent sources (DC, PULSE, PWL, SIN, EXP)"
+description = "V and I independent sources (DC, finite PULSE, repeated/file PWL, damped SIN, EXP)"
 parse = "done"
 elab = "done"
 exec = "done"
@@ -195,9 +258,18 @@ exec = "done"
 verified = "done"
 
 [[items]]
+id = "analysis.dc"
+category = "analysis"
+description = "Native .DC linear sweep of a single independent V or I source, top-level parameter or RLC value, positional or START/STOP/STEP, including descending sweeps and .MEASURE DC"
+parse = "done"
+elab = "done"
+exec = "done"
+verified = "done"
+
+[[items]]
 id = "analysis.op"
 category = "analysis"
-description = ".OP DC operating point"
+description = ".OP DC operating point with default node voltages and current/power report"
 parse = "done"
 elab = "done"
 exec = "done"
@@ -206,7 +278,7 @@ verified = "done"
 [[items]]
 id = "analysis.tran"
 category = "analysis"
-description = ".TRAN transient analysis with breakpoints, LTE step control, and Rayon --mt parallelism"
+description = ".TRAN transient analysis with START, SIMSTART, segmented steps, breakpoints, LTE step control, and Rayon --mt parallelism"
 parse = "done"
 elab = "done"
 exec = "done"
@@ -260,7 +332,7 @@ verified = "done"
 [[items]]
 id = "output.probe"
 category = "output"
-description = ".PROBE TRAN/AC/STATEYE V(n), V(a,b), VDB/VM/VP/VR/VI, hierarchical nodes, and alias=par('expr')"
+description = ".PROBE OP/DC/TRAN/AC/STATEYE, I(R/C/L/V/I/E/F/G/H) in electrical analyses, V(n), V(a,b), VDB/VM/VP/VR/VI, hierarchical nodes, and alias=par('expr')"
 parse = "done"
 elab = "done"
 exec = "done"
@@ -269,8 +341,44 @@ verified = "done"
 [[items]]
 id = "output.print_measure"
 category = "output"
-description = ".PRINT and .MEASURE (TRAN/AC/STATEYE TRIG/TARG, WHEN, FIND/AT, MAX/MIN/PP/AVG/RMS/INTEG, PARAM, Heye/Veye)"
+description = ".PRINT and .MEASURE (TRAN/AC/STATEYE TRIG/TARG, windowed WHEN/FIND with REVERSE, DERIV AT/WHEN, TRAN PPJITTER, MAX/MIN/PP/AVG/RMS/INTEG, PARAM, Heye/Veye)"
 parse = "done"
 elab = "done"
 exec = "done"
 verified = "done"
+
+[[items]]
+id = "elem.behavioral"
+category = "devices"
+description = "B sources, E/G VALUE and TABLE, polynomial controlled sources"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"
+
+[[items]]
+id = "analysis.multi"
+category = "analysis"
+description = "Multiple analyses, AC/TRAN SWEEP, inline DATA and top-level IF conditions"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"
+
+[[items]]
+id = "analysis.tf"
+category = "analysis"
+description = "Small-signal DC transfer, input and output resistance"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"
+
+[[items]]
+id = "analysis.four"
+category = "analysis"
+description = "Last-period Fourier harmonics and THD"
+parse = "partial"
+elab = "partial"
+exec = "partial"
+verified = "partial"

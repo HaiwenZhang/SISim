@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The SISim Authors
 
+mod four;
 pub mod measure;
 
 use std::fs;
@@ -111,6 +112,17 @@ pub fn run_netlist_to_memory(
     run_netlist_to_memory_with_threads(path, backend_kind, solver, 0)
 }
 
+fn add_fourier_report(job: &SimJob, wf: Option<&Waveforms>, st: &mut RunStats) {
+    if !job.four.is_empty()
+        && let Some(w) = wf
+    {
+        st.extra_outputs.push(sisim_ir::ExtraOutput {
+            rel_path: "*.four".into(),
+            bytes: four::report(w, &job.four).into_bytes(),
+        });
+    }
+}
+
 type JobMemResult = Result<(Vec<Waveforms>, RunStats), Vec<Diagnostic>>;
 
 /// Parse, elaborate, and run an HSPICE netlist into in-memory `Waveforms` with explicit thread count.
@@ -136,6 +148,7 @@ pub fn run_netlist_to_memory_with_threads(
                     let mut sink = MemorySink::new();
                     let mut st = backend.run(job, &mut sink)?;
                     let plots = sink.into_plots();
+                    add_fourier_report(job, plots.first(), &mut st);
                     if !job.measures.is_empty() {
                         st.measures = evaluate_job_measures(job, plots.first(), &st.measures);
                     }
@@ -163,6 +176,7 @@ pub fn run_netlist_to_memory_with_threads(
             match backend.run(job, &mut sink) {
                 Ok(mut st) => {
                     let job_plots = sink.into_plots();
+                    add_fourier_report(job, job_plots.first(), &mut st);
                     if !job.measures.is_empty() {
                         st.measures = evaluate_job_measures(job, job_plots.first(), &st.measures);
                     }
@@ -222,7 +236,8 @@ pub fn run_netlist(
         let run_jobs_par = checked.jobs.len() > 1 && par_enabled();
 
         let job_needs_postproc = |job: &SimJob| -> bool {
-            !job.measures.is_empty()
+            !job.four.is_empty()
+                || !job.measures.is_empty()
                 || job
                     .prints
                     .iter()
@@ -242,8 +257,13 @@ pub fn run_netlist(
                 _ => String::new(),
             };
             // Write extra outputs produced by backend (e.g. `.LIN` `.sNp` or `.STATEYE` `printSte/`)
+            add_fourier_report(job, wf, st);
             for extra in &st.extra_outputs {
-                let target = out_dir.join(&extra.rel_path);
+                let target = if let Some(ext) = extra.rel_path.strip_prefix("*.") {
+                    out_dir.join(format!("{stem}{suffix}.{ext}"))
+                } else {
+                    out_dir.join(&extra.rel_path)
+                };
                 if let Some(parent) = target.parent()
                     && !parent.as_os_str().is_empty()
                 {
@@ -672,6 +692,80 @@ mod tests {
                 rep.overall_max_abs_diff
             );
         }
+    }
+
+    #[test]
+    fn clock_jitter_and_slew() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cases/stimulus/clock_jitter.sp");
+        let (_, stats) =
+            run_netlist_to_memory_with_threads(&path, BackendKind::Rust, NativeSolver::Klu, 1)
+                .unwrap();
+        let results = &stats[0].measures;
+        // The first crossing fixes the phase. The remaining offsets from
+        // a 220 MHz clock are -6/11, -1/11 and -7/11 ns.
+        let expected = [
+            ("period_pp", 1e-9),
+            ("tie_pp", 2e-9 / 3.0),
+            ("ref_pp", 6e-9 / 11.0),
+            ("both_pp", 38e-9 / 23.0),
+            ("fall_pp", 0.0),
+            ("slew", 1e9),
+            ("down", -1e9),
+            ("latest", 9.5e-9),
+            ("second_rev", 9.5e-9),
+            ("span", 8.5e-9),
+        ];
+        assert_eq!(results.len(), expected.len());
+        for (result, (name, value)) in results.iter().zip(expected) {
+            assert_eq!(result.name, name);
+            let actual = result.value.unwrap();
+            assert!(
+                (actual - value).abs() <= 1e-18 + 1e-8 * value.abs(),
+                "{name}: {actual} vs {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn measure_windows_and_invalid_jitter() {
+        let path = std::env::temp_dir().join(format!("sisim_window_{}.sp", std::process::id()));
+        let deck = "* Windowed measurements\nV1 a 0 PWL(0 0 1n 1 2n 0)\nR1 a 0 1k\n.tran 10p 2n\n";
+        fs::write(
+            &path,
+            format!(
+                "{deck}.meas t WHEN v(a)=0.5 FROM=1n\n\
+            .meas v FIND v(a) AT=0.5n FROM=1n\n\
+            .meas j PPJITTER v(a) VAL=0.5\n\
+            .meas d DERIV('v(a)') FROM=1n WHEN v(a)=0.5 FALL=LAST\n\
+            .meas m FIND v(a) WHEN v(a)=0.5 TO=1n FALL=1\n.end\n"
+            ),
+        )
+        .unwrap();
+        let (_, stats) =
+            run_netlist_to_memory_with_threads(&path, BackendKind::Rust, NativeSolver::Klu, 1)
+                .unwrap();
+        let r = &stats[0].measures;
+        assert_eq!(r.len(), 5);
+        assert!((r[0].value.unwrap() - 1.5e-9).abs() < 1e-18);
+        assert_eq!(r[1].value, None);
+        assert_eq!(r[2].value, None);
+        assert!((r[3].value.unwrap() + 1e9).abs() < 1.0);
+        assert_eq!(r[4].value, None);
+        for options in [
+            "EDGE=rise",
+            "VAL=0.5 TYPE=bad",
+            "VAL=0.5 EDGE=bad",
+            "VAL=0.5 REF_FREQ=0",
+        ] {
+            fs::write(
+                &path,
+                format!("{deck}.meas tran j PPJITTER v(a) {options}\n.end\n"),
+            )
+            .unwrap();
+            assert!(check_netlist(&path).is_err(), "{options}");
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

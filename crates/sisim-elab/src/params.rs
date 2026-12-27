@@ -96,6 +96,10 @@ impl ParamScope {
     /// Evaluate a string that is either a bare engineering number or an HSPICE expression.
     pub fn eval_str(&self, raw: &str, origin: &Origin, diags: &mut Vec<Diagnostic>) -> Option<f64> {
         let trimmed = raw.trim();
+        let trimmed = trimmed
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(trimmed);
         if let Ok(v) = parse_number(trimmed) {
             return Some(v);
         }

@@ -189,6 +189,7 @@ fn main() -> ExitCode {
                         job.probes.len(),
                         match job.analysis {
                             sisim_ir::Analysis::Op => "OP",
+                            sisim_ir::Analysis::Dc(_) => "DC",
                             sisim_ir::Analysis::Tran(_) => "TRAN",
                             sisim_ir::Analysis::Ac(_) => "AC",
                             sisim_ir::Analysis::StatEye(_) => "STATEYE",

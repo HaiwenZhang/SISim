@@ -476,6 +476,12 @@ impl PatWave {
 
 #[derive(Debug, Clone)]
 pub enum Waveform {
+    Timed {
+        wave: Box<Waveform>,
+        repeat: Option<(f64, f64)>,
+        stop: Option<f64>,
+        hold: f64,
+    },
     Dc(f64),
     Pulse {
         v1: f64,
@@ -514,6 +520,23 @@ impl Waveform {
 
     pub fn eval(&self, t: f64) -> WaveSample {
         match self {
+            Waveform::Timed {
+                wave,
+                repeat,
+                stop,
+                hold,
+            } => {
+                if stop.is_some_and(|end| t >= end) {
+                    return WaveSample::voltage(*hold);
+                }
+                let x = match repeat {
+                    Some((from, period)) if t >= from + period => {
+                        from + (t - from).rem_euclid(*period)
+                    }
+                    _ => t,
+                };
+                wave.eval(x)
+            }
             Waveform::Dc(v) => WaveSample::voltage(*v),
             Waveform::Pulse {
                 v1,
@@ -610,7 +633,40 @@ impl Waveform {
 
     pub fn collect_breakpoints(&self, t0: f64, t1: f64, out: &mut Vec<f64>) {
         match self {
-            Waveform::Dc(_) | Waveform::Sin { .. } => {}
+            Waveform::Timed {
+                wave, repeat, stop, ..
+            } => {
+                let end = stop.unwrap_or(t1).min(t1);
+                if let Some(s) = stop
+                    && *s >= t0
+                    && *s <= t1
+                {
+                    out.push(*s);
+                }
+                if let Some((from, period)) = repeat {
+                    let mut pts = Vec::new();
+                    wave.collect_breakpoints(0., from + period, &mut pts);
+                    for t in pts {
+                        if t >= t0 && t <= end {
+                            out.push(t);
+                        }
+                        if t >= *from && end > t {
+                            let first = ((t0 - t) / period).ceil().max(1.) as usize;
+                            for k in first..=((end - t) / period).floor() as usize {
+                                out.push(t + k as f64 * period);
+                            }
+                        }
+                    }
+                } else {
+                    wave.collect_breakpoints(t0, end, out);
+                }
+            }
+            Waveform::Sin { td, .. } => {
+                if *td >= t0 && *td <= t1 {
+                    out.push(*td);
+                }
+            }
+            Waveform::Dc(_) => {}
             Waveform::Pulse {
                 td,
                 tr,

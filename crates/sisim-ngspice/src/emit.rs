@@ -39,6 +39,7 @@ fn emit_waveform(wf: &Waveform, tstop: f64) -> Result<String, String> {
         } => Ok(format!(
             "PULSE({v1:.15e} {v2:.15e} {td:.15e} {tr:.15e} {tf:.15e} {pw:.15e} {per:.15e})"
         )),
+        Waveform::Timed { .. } => Err("extended stimuli require native backend".into()),
         Waveform::Pwl(pts) => {
             let mut s = String::from("PWL(");
             for (t, v) in pts {
@@ -99,6 +100,7 @@ pub fn emit_ngspice_deck(job: &SimJob) -> Result<String, String> {
 
     let tstop = match &job.analysis {
         Analysis::Tran(tr) => tr.tstop,
+        Analysis::Dc(_) => return Err("use the native backend for .DC".into()),
         Analysis::Op => 0.0,
         Analysis::Ac(_) => return Err("ngspice adapter does not support .AC/.LIN".into()),
         Analysis::StatEye(_) => return Err("ngspice does not support .STATEYE".into()),
@@ -364,6 +366,7 @@ pub fn emit_ngspice_deck(job: &SimJob) -> Result<String, String> {
                 tr.tstep, tr.tstop, tr.tstart, tmax
             );
         }
+        Analysis::Dc(_) => return Err("use the native backend for .DC".into()),
         Analysis::Op => {
             let _ = writeln!(out, ".op");
         }

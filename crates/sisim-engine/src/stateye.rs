@@ -405,6 +405,8 @@ fn build_step_tran_job(
         .collect();
 
     job.analysis = Analysis::Tran(TranAnalysis {
+        simstart: 0.,
+        segments: Vec::new(),
         tstep: dt_step,
         tstop,
         tstart: 0.0,

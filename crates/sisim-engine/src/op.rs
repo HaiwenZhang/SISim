@@ -89,6 +89,11 @@ fn run_nr_dc(
                 damp = damp.min(0.35 / dv);
             }
         }
+        for device in &circuit.basic {
+            converged =
+                converged && device.converged(sol, &next_sol, options.reltol, options.abstol);
+            damp = damp.min(device.damping(sol, &next_sol));
+        }
         if damp < 1.0 {
             for i in 0..n {
                 sol[i] += damp * (next_sol[i] - sol[i]);
