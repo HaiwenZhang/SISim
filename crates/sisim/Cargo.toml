@@ -17,6 +17,5 @@ sisim-ir.workspace = true
 sisim-elab.workspace = true
 sisim-fit.workspace = true
 sisim-engine.workspace = true
-sisim-ngspice.workspace = true
 rayon.workspace = true
 thiserror.workspace = true

@@ -21,4 +21,4 @@ probe = "v(rx_p,rx_n)"
 min_swing = 0.6
 
 [[checks]]
-kind = "ngspice_raw_load"
+kind = "raw_roundtrip"

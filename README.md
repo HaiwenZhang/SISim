@@ -8,7 +8,7 @@ The native engine supports a subset of HSPICE B-2008.09 and SI extensions. Check
 
 ## Run your first simulation
 
-Use stable Rust and Cargo. Run the following commands from the repository root. The default Rust backend works without ngspice.
+Use stable Rust and Cargo. Run the following commands from the repository root. All simulations use the native Rust engine.
 
 ```sh
 cargo build --release --locked -p sisim-cli
@@ -108,18 +108,18 @@ Run `./target/release/spice-si --help` for all commands or append `--help` to a 
 | `run --out DIR --format raw\|csv` | Defaults to binary RAW files in `out/`. |
 | `run --solver klu\|markowitz\|dense` | Selects the native linear solver. KLU is the default. |
 | `run --mt N` | Uses one thread for `1`. The default `0` selects up to 16 automatically. |
-| `run --backend ngspice` | Runs an external ngspice executable. Use `--ngspice-bin PATH` to specify its location. |
 | `compare REF.raw ACTUAL.raw --tol 0.005` | Compares RAW waveforms at common timestamps. The default absolute voltage tolerance is 5 mV. |
 
 ## Development
 
 ```sh
+cargo build -p sisim-ami-worker
 cargo test --workspace
 cargo xtask check-policy
 cargo xtask regress
 ```
 
-Regression cases pair a netlist with a `.case.toml` file describing the checks. Use `cargo xtask regress --filter rc_step` to run just the [RC regression](cases/basic/rc_step.case.toml). See the [CI workflow](.github/workflows/ci.yml) for formatting and lint checks.
+Regression cases pair a netlist with a `.case.toml` file describing the checks. The [RC regression](cases/basic/rc_step.case.toml) compares the KLU and Markowitz solvers and verifies that the RAW file preserves probe columns, timestamps and values. Run it with `cargo xtask regress --filter rc_step`. See the [CI workflow](.github/workflows/ci.yml) for formatting and lint checks.
 
 ## License
 

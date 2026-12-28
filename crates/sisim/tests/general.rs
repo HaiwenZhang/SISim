@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The SISim Authors
 
-use sisim::{
-    BackendKind, NativeSolver, RunConfig, run_netlist, run_netlist_to_memory_with_threads,
-};
+use sisim::{NativeSolver, RunConfig, run_netlist, run_netlist_to_memory_with_threads};
 use sisim_wave::Waveforms;
 use std::{
     fs,
@@ -14,7 +12,7 @@ fn example(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../cases/general/{name}.sp"))
 }
 fn run(path: &Path) -> Vec<Waveforms> {
-    run_netlist_to_memory_with_threads(path, BackendKind::Rust, NativeSolver::Klu, 1)
+    run_netlist_to_memory_with_threads(path, NativeSolver::Klu, 1)
         .unwrap()
         .0
 }

@@ -1,5 +1,5 @@
 netlist = "tdr_reflections.sp"
-description = "TDR open (+2x) & short (0V) reflections at 2*td=1.0ns + dual-backend"
+description = "TDR open (+2x) & short (0V) reflections at 2*td=1.0ns + KLU vs Markowitz"
 
 [[checks]]
 kind = "at_time"
@@ -37,5 +37,5 @@ expected = 0.0
 tol = 2e-3
 
 [[checks]]
-kind = "dual_backend"
+kind = "solver_equivalence"
 tol_v = 5e-3

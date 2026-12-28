@@ -13,7 +13,7 @@ fn layer_of(crate_name: &str) -> Option<u8> {
         }
         "sisim-ir" => Some(2),
         "sisim-elab" | "sisim-fit" => Some(3),
-        "sisim-engine" | "sisim-ngspice" => Some(4),
+        "sisim-engine" => Some(4),
         "sisim" | "sisim-cli" | "sisim-testkit" | "xtask" => Some(5),
         _ => None,
     }
@@ -59,7 +59,7 @@ pub fn check_policy(root: &Path) -> Result<(), String> {
                 file.strip_prefix(root).unwrap_or(file).display()
             ));
         }
-        // Check KLU clean-room rule: no ngspice KLU file paths or LGPL notices in klu/
+        // Check KLU clean-room rule: no SuiteSparse references or LGPL notices in klu/
         let rel = file.strip_prefix(root).unwrap_or(file).to_string_lossy();
         if rel.contains("sisim-linalg/src/klu/") {
             if first_line != "// SPDX-License-Identifier: Apache-2.0" {
@@ -146,13 +146,6 @@ pub fn check_policy(root: &Path) -> Result<(), String> {
             if pkg_layer == 4 && (dep == "sisim-netlist" || dep == "sisim-elab") {
                 errors.push(format!(
                     "Backend isolation violation: {pkg} must not depend on {dep}"
-                ));
-            }
-            if (pkg == "sisim-engine" && dep == "sisim-ngspice")
-                || (pkg == "sisim-ngspice" && dep == "sisim-engine")
-            {
-                errors.push(format!(
-                    "Backends must not depend on each other: {pkg} -> {dep}"
                 ));
             }
         }

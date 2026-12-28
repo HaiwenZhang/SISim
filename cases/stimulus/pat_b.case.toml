@@ -1,6 +1,6 @@
 netlist = "pat_b.sp"
-description = "PAT B-group RC-loaded T-line (dual-backend <= 5mV)"
+description = "PAT B-group RC-loaded T-line (KLU vs Markowitz <= 5mV)"
 
 [[checks]]
-kind = "dual_backend"
+kind = "solver_equivalence"
 tol_v = 5e-3

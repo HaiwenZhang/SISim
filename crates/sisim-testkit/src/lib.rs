@@ -9,9 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
-use sisim::{
-    BackendKind, NativeSolver, install_pool, par_enabled, run_netlist_to_memory_with_threads,
-};
+use sisim::{NativeSolver, install_pool, par_enabled, run_netlist_to_memory_with_threads};
 use sisim_wave::validate_waveforms;
 
 use crate::case::CaseSpec;
@@ -60,13 +58,7 @@ pub fn run_case_file_with_threads(case_toml: &Path, threads: usize) -> Result<()
         .map_err(|e| format!("invalid TOML in '{}': {e}", case_toml.display()))?;
     let case_dir = case_toml.parent().unwrap_or_else(|| Path::new("."));
     let netlist_path = case_dir.join(&spec.netlist);
-    let backend = match spec.backend.as_str() {
-        "ngspice" => BackendKind::Ngspice,
-        _ => BackendKind::Rust,
-    };
-
-    let res =
-        run_netlist_to_memory_with_threads(&netlist_path, backend, NativeSolver::Klu, threads);
+    let res = run_netlist_to_memory_with_threads(&netlist_path, NativeSolver::Klu, threads);
     if spec.expect == "error" {
         match res {
             Ok(_) => {

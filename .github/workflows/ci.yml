@@ -19,5 +19,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Policy check (SPDX & crate layering)
         run: cargo xtask check-policy
+      - name: Build worker for IBIS-AMI tests
+        run: cargo build -p sisim-ami-worker
       - name: Test
         run: cargo test --workspace
+      - name: Run regression cases
+        run: cargo xtask regress

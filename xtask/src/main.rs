@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The SISim Authors
 
-mod ngspice;
 mod policy;
 
 use std::path::PathBuf;
@@ -20,15 +19,6 @@ struct Cli {
 enum Command {
     /// Check SPDX headers and crate dependency layering rules.
     CheckPolicy,
-    /// Build the reference ngspice binary out-of-tree into target/ngspice-47.
-    NgspiceBuild {
-        /// Parallel build jobs (default: 32).
-        #[arg(short = 'j', long, default_value_t = 32)]
-        jobs: usize,
-        /// Force rebuild even if binary already exists.
-        #[arg(long)]
-        force: bool,
-    },
     /// Run all regression cases under cases/.
     Regress {
         /// Optional path filter substring.
@@ -52,7 +42,6 @@ fn main() -> ExitCode {
     let root = workspace_root();
     let result = match cli.command {
         Command::CheckPolicy => policy::check_policy(&root),
-        Command::NgspiceBuild { jobs, force } => ngspice::build_ngspice(&root, jobs, force),
         Command::Regress { filter, jobs } => {
             sisim_testkit::run_all_cases_with_jobs(&root.join("cases"), filter.as_deref(), jobs)
                 .map(|summary| {

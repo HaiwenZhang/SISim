@@ -1,5 +1,5 @@
 netlist = "rl_step.sp"
-description = "RL ramp-step analytic inductor voltage (tau = L/R = 500ps) + dual-backend"
+description = "RL ramp-step analytic inductor voltage (tau = L/R = 500ps) + KLU vs Markowitz"
 
 [[checks]]
 kind = "analytic_rl_step"
@@ -11,5 +11,5 @@ tr = 1e-11
 tol = 1.5e-3
 
 [[checks]]
-kind = "dual_backend"
+kind = "solver_equivalence"
 tol_v = 2e-3

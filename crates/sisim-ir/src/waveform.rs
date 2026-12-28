@@ -204,55 +204,6 @@ impl LfsrWave {
             }
         }
     }
-
-    pub fn to_pwl(&self, t_stop: f64) -> Vec<(f64, f64)> {
-        let ui = self.bit_period();
-        let mut pts = Vec::new();
-        let v0 = self.level_for_bit(self.bit_at(0));
-        pts.push((0.0, v0));
-        if t_stop <= self.td {
-            if t_stop > 0.0 {
-                pts.push((t_stop, v0));
-            }
-            return pts;
-        }
-        let k_max = (((t_stop - self.td) / ui).ceil().max(0.0) as u64) + 2;
-        for k in 1..=k_max {
-            let b_prev = self.bit_at(k - 1);
-            let b_cur = self.bit_at(k);
-            if b_prev == b_cur {
-                continue;
-            }
-            let v_prev = self.level_for_bit(b_prev);
-            let v_cur = self.level_for_bit(b_cur);
-            let ramp = if v_cur > v_prev { self.tr } else { self.tf }.min(ui);
-            let t_end = self.td + (k as f64) * ui;
-            let t_start = (t_end - ramp).max(0.0);
-            if t_start > t_stop {
-                break;
-            }
-            if pts.last().map(|p| p.0).unwrap_or(-1.0) < t_start {
-                pts.push((t_start, v_prev));
-            }
-            if ramp > 0.0 {
-                if t_end <= t_stop {
-                    pts.push((t_end, v_cur));
-                } else {
-                    pts.push((t_stop, self.eval(t_stop).value));
-                    break;
-                }
-            } else {
-                // Near-instant step for ngspice PWL
-                let t_step = (t_start + 1e-15).min(t_stop);
-                pts.push((t_step, v_cur));
-            }
-        }
-        let last_t = pts.last().map(|p| p.0).unwrap_or(0.0);
-        if last_t < t_stop {
-            pts.push((t_stop, self.eval(t_stop).value));
-        }
-        pts
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -423,54 +374,6 @@ impl PatWave {
                 }
             }
         }
-    }
-
-    pub fn to_pwl(&self, t_stop: f64) -> Result<Vec<(f64, f64)>, String> {
-        if self.has_high_z() {
-            return Err(
-                "PAT waveform contains High-Z ('Z') state which cannot be lowered to PWL".into(),
-            );
-        }
-        let ui = self.tsample;
-        let mut pts = Vec::new();
-        let v0 = self.voltage_for_symbol(self.symbol_at(0)).unwrap();
-        pts.push((0.0, v0));
-        let k_max = (((t_stop - self.td) / ui).ceil().max(0.0) as u64) + 2;
-        for k in 1..=k_max {
-            let s_prev = self.symbol_at(k - 1);
-            let s_cur = self.symbol_at(k);
-            if s_prev == s_cur {
-                continue;
-            }
-            let v_prev = self.voltage_for_symbol(s_prev).unwrap();
-            let v_cur = self.voltage_for_symbol(s_cur).unwrap();
-            let ramp = if v_cur > v_prev { self.tr } else { self.tf }.min(ui);
-            let t_k = self.td + (k as f64) * ui;
-            let t_start = (t_k - 0.5 * ramp).max(0.0);
-            let t_end = t_k + 0.5 * ramp;
-            if t_start > t_stop {
-                break;
-            }
-            if pts.last().map(|p| p.0).unwrap_or(-1.0) < t_start {
-                pts.push((t_start, v_prev));
-            }
-            if ramp > 0.0 {
-                if t_end <= t_stop {
-                    pts.push((t_end, v_cur));
-                } else {
-                    pts.push((t_stop, self.eval(t_stop).value));
-                    break;
-                }
-            } else {
-                let t_step = (t_k + 1e-15).min(t_stop);
-                pts.push((t_step, v_cur));
-            }
-        }
-        let last_t = pts.last().map(|p| p.0).unwrap_or(0.0);
-        if last_t < t_stop {
-            pts.push((t_stop, self.eval(t_stop).value));
-        }
-        Ok(pts)
     }
 }
 

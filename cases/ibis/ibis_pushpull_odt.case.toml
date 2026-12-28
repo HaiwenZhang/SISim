@@ -30,4 +30,4 @@ expected = 0.0
 tol = 5e-3
 
 [[checks]]
-kind = "ngspice_raw_load"
+kind = "raw_roundtrip"

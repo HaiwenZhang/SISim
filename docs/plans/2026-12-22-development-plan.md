@@ -21,7 +21,7 @@ flowchart LR
 
 | 里程碑 | 预计周次 | 对外可用能力 |
 | --- | --- | --- |
-| M1 | W7 | HSPICE 网表（RLC/T/LFSR/PAT/.PROBE）经 ngspice 出探针电压二进制 raw 文件 |
+| M1 | W7 | HSPICE 网表（RLC/T/LFSR/PAT/.PROBE）经原生引擎输出探针电压二进制 raw 文件 |
 | M2 | W14 | 同一网表在纯 Rust 引擎（自研 Markowitz 稀疏 LU）运行，与 M1 逐探针一致 |
 | M3 | W32 | IBIS 收发 + Touchstone/RLC/.sp/W 线通道联合仿真 |
 | M4 | 持续 | 目标版本 HSPICE 语法清单全部通过 |
@@ -31,7 +31,7 @@ flowchart LR
 
 ## P0 工程基建（W1–W2）
 
-**目标**　仓库可构建、可测试、可一键得到参考 ngspice。
+**目标**　仓库可构建、可测试。
 
 | 任务 | 位置 | 说明 |
 | --- | --- | --- |
@@ -39,17 +39,15 @@ flowchart LR
 | 创建全部 crate 空壳 | `crates/*` | 按架构文档建 `lib.rs` 与模块占位，确保依赖方向正确 |
 | 许可文件 | `LICENSE`、`NOTICE`、`licenses/`、`THIRD-PARTY-NOTICES.md` | 主体 Apache-2.0（已就位）；workspace `license = "Apache-2.0"`，含移植代码的 crate 声明组合许可；CI 检查每个 `.rs` 文件有 SPDX 头 |
 | CI | `.github/workflows/ci.yml` | fmt、clippy `-D warnings`、test、`cargo deny`（许可+分层检查） |
-| 参考 ngspice 构建 | `xtask/src/ngspice.rs` | `cargo xtask ngspice-build`：在 `target/ngspice-47/` 外部构建，记录 configure 选项、版本与二进制校验值 |
 | 用例框架 | `sisim-testkit`、`cases/` | `case.toml` schema、用例发现、`cargo xtask regress` |
 | 兼容清单骨架 | `compat/hspice-B-2008.09.toml` | 先录入 M1 涉及的约 40 项语法 |
 
 **退出条件**
 - `cargo test --workspace` 与 CI 全绿。
-- `cargo xtask ngspice-build` 后能用参考 ngspice 手工跑通一个 RC 网表。
 
 ## P1 HSPICE 前端与 M1 参考波形（W3–W7）
 
-**目标**　需求第 3 节的 4 组基准网表（PRBS7/PAT × A/B）经 ngspice 输出正确探针电压。
+**目标**　需求第 3 节的 4 组基准网表（PRBS7/PAT × A/B）经原生引擎输出正确探针电压。
 
 ### W3 `sisim-source` + `sisim-expr`
 - [ ] `SourceMap`、`Span` 行列换算、`Origin` 引用链、`Diagnostic` 文本渲染。
@@ -77,10 +75,9 @@ flowchart LR
 - [ ] `capability.rs`：遇到 `Unknown` 或未实现器件，汇总报错。
 - 测试：PRBS7 周期 127、首位与移位方向；PAT `B0011` 循环 → `00110011`；非法字符与越界 RB 报错。
 
-### W7 `sisim-wave` + `sisim-ngspice` + CLI → **M1**
+### W7 `sisim-wave` + CLI → **M1**
 - [ ] `WaveSink`、`MemorySink`、`CsvSink`、`validate.rs`。
 - [ ] **二进制 raw**：`raw/writer.rs`（ASCII 头、小端 f64 点优先、定宽 `No. Points` 回填、多 plot 拼接、异常中止回填）与 `raw/reader.rs`（binary/ascii、多 plot）。
-- [ ] ngspice 适配：`emit.rs` 扁平网表、`pwl.rs`（LFSR/PAT → PWL；Z 态在能力检查中拒绝）、`runner.rs`、`import.rs`（复用 raw 读取器）。
 - [ ] 门面 `run_netlist()`，CLI `spice-si run` / `spice-si check`。
 - [ ] `cases/stimulus/` 4 组基准 + `cases/errors/` 首批失败路径。
 
@@ -89,7 +86,7 @@ flowchart LR
 - B 组：500 ps 一阶响应解析解，误差 ≤ 5 mV。
 - PRBS7 与等价 PAT 结果一致；步长 5 ps → 2.5 ps 变化 ≤ 2 mV。
 - 缺失节点、未知语句、文件缺失均以非零码退出并定位行号。
-- `spice-si` 默认生成二进制 raw：数据区长度 = 点数 × 变量数 × 8；参考 ngspice `load` 可读回且与其原生 raw 逐列一致。
+- `spice-si` 默认生成二进制 raw：数据区长度 = 点数 × 变量数 × 8；自带读取器读回的探针列、时间戳和采样值与内存结果一致。
 
 ## P2 原生线性电路核心与 Sparse 移植（W8–W11）
 
@@ -113,11 +110,11 @@ flowchart LR
 | --- | --- | --- |
 | W12 | `analysis/breakpoints.rs`（源断点、tstop、输出时刻）；`integrate/lte.rs` 截断误差步长控制；Gear2；拒步回滚（`integrate/state.rs` 接受/回滚） | `src/spicelib/analysis/dctran.c`、`cktterr.c` |
 | W13 | `devices/tline_ideal.rs`：特征线法 + `history/delay.rs` 插值历史；延迟引入的断点 | `src/spicelib/devices/tra/` |
-| W14 | 原生 LFSR/PAT（含 Z 高阻：源支路断开）；`spice-si compare`；双后端回归纳入 CI | — |
+| W14 | 原生 LFSR/PAT（含 Z 高阻：源支路断开）；`spice-si compare`；求解器对照回归纳入 CI | — |
 
 **M2 退出条件**
-- M1 全部用例原生后端通过；与 ngspice 在公共物理时刻逐列最大差 ≤ 5 mV。
-- 默认后端改为 `rust`；任何不支持器件直接报错，不回退。
+- M1 全部用例通过，原生求解器在公共物理时刻逐列最大差 ≤ 5 mV。
+- 原生引擎遇到不支持的器件时直接报错。
 - 输出只含接受步；时间单调、无重复点。
 
 ## P4 KLU 求解器与 PCB 互连（W15–W20）
@@ -126,7 +123,7 @@ flowchart LR
 | --- | --- | --- |
 | W15 | `linalg/klu`：`btf/maxtrans.rs`、`btf/strongcomp.rs`、`amd.rs`、`analyze.rs` | 随机矩阵上 BTF 块结构正确；AMD 填充量与参考 ngspice KLU 同量级 |
 | W16 | `klu/kernel.rs`（Gilbert-Peierls、DFS 可达集、部分选主 + 对角优先容差、对称剪枝）、`factor.rs`、`refactor.rs`、`scale.rs`、`solve.rs`、`diag.rs`（rcond、增长因子）；复数实例化 | 与 Markowitz、dense 三方一致；refactor 在结构不变时被复用 |
-| W17 | 引擎 `--solver markowitz\|klu`，默认 KLU；`newton.rs` 框架；性能基线：1e4 节点 RLC 梯形网络，对比两种求解器及参考 ngspice（Sparse / KLU 模式） | criterion 基准入库 |
+| W17 | 引擎 `--solver markowitz\|klu`，默认 KLU；`newton.rs` 框架；性能基线：1e4 节点 RLC 梯形网络，对比两种原生求解器 | criterion 基准入库 |
 | W18 | W 元件常系数 RLGC：单线有损（解析/特征线 + 卷积） | 对照 ngspice LTRA 示例（`examples/TransmissionLines/ltra*`） |
 | W19 | W 元件多导体耦合：模态分解，差分对、近端/远端串扰 | 对照 ngspice CPL/TXL 示例；奇偶模延迟解析解 |
 | W20 | 匹配/开路/短路反射、TDR 用例；`cases/tline/` 补齐 | 反射系数解析解 |
@@ -204,7 +201,7 @@ flowchart LR
 | --- | --- |
 | D1 | workspace、toolchain、lints、15 个 crate 空壳（许可文件已就位），确认 `cargo build` |
 | D2 | CI（fmt/clippy/test/deny），分层依赖检查脚本 |
-| D3–D4 | `xtask ngspice-build`：外部构建 references/ngspice-47，记录版本与校验值 |
+| D3–D4 | 建立 RC 基准网表与波形读写测试 |
 | D5 | 手写 `cases/stimulus/` 四份基准网表与 `case.toml` schema |
 | D6–D7 | `sisim-testkit` 用例发现与 `cargo xtask regress` 空跑 |
 | D8 | `compat/hspice-B-2008.09.toml` 首批条目与校验测试 |

@@ -1,5 +1,5 @@
 netlist = "rc_step.sp"
-description = "RC ramp-step analytic response (tau = 500ps) + dual-backend + raw load"
+description = "RC ramp-step analytic response (tau = 500ps) + KLU vs Markowitz + RAW roundtrip"
 
 [[checks]]
 kind = "analytic_rc_step"
@@ -12,8 +12,8 @@ tr = 1e-11
 tol = 1e-3
 
 [[checks]]
-kind = "dual_backend"
+kind = "solver_equivalence"
 tol_v = 2e-3
 
 [[checks]]
-kind = "ngspice_raw_load"
+kind = "raw_roundtrip"

@@ -4,6 +4,7 @@
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaseSpec {
     /// Netlist path relative to the `case.toml` directory.
     pub netlist: String,
@@ -12,9 +13,6 @@ pub struct CaseSpec {
     pub expect: String,
     /// Optional expected diagnostic code (e.g. `"E0307"`) when `expect = "error"`.
     pub error_code: Option<String>,
-    /// Backend to run (`"rust"` default or `"ngspice"`).
-    #[serde(default = "default_backend")]
-    pub backend: String,
     /// Optional description for test output.
     pub description: Option<String>,
     /// List of post-run verification checks.
@@ -24,10 +22,6 @@ pub struct CaseSpec {
 
 fn default_expect() -> String {
     "pass".to_string()
-}
-
-fn default_backend() -> String {
-    "rust".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,8 +75,8 @@ pub enum CheckSpec {
         tol_v: f64,
         tol_t: f64,
     },
-    /// Run both native Rust and reference ngspice backends and compare all probes at common timestamps.
-    DualBackend { tol_v: f64 },
+    /// Compare the default KLU result with the native Markowitz solver at common timestamps.
+    SolverEquivalence { tol_v: f64 },
     /// Run native Rust on `fine_netlist` (relative to case dir) and verify convergence vs main `netlist`.
     StepHalving { fine_netlist: String, tol_v: f64 },
     /// Run native Rust on `other_netlist` and verify exact probe equivalence (e.g. LFSR == PAT).
@@ -114,8 +108,6 @@ pub enum CheckSpec {
     },
     /// Verify probe achieves at least `min_swing` peak-to-peak amplitude (non-trivial switching).
     MinSwing { probe: String, min_swing: f64 },
-    /// Write binary `.raw`, read back via `sisim_wave::read_raw_file`, and load in reference `ngspice -p -n`.
-    NgspiceRawLoad,
-    /// Verify running the netlist on a specific backend fails with `code` (e.g. PAT 'Z' on ngspice -> E0504).
-    BackendError { backend: String, code: String },
+    /// Write binary RAW and verify the samples with the native reader.
+    RawRoundtrip,
 }

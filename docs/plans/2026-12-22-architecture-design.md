@@ -5,7 +5,7 @@
 ## 1. 设计原则
 
 1. **分层单向依赖**　源文件 → 语法 → 展开 → IR → 后端 → 波形输出。下层不感知上层：解析器不知道求解器，求解器不知道 HSPICE 语法。
-2. **IR 是唯一契约**　原生引擎和 ngspice 参考后端都只消费同一份展开后的 `SimJob`，保证双后端对比的是同一电路。
+2. **IR 是唯一契约**　原生引擎只消费展开后的 `SimJob`，各线性求解器使用相同的电路和分析设置。
 3. **不静默**　每条语句要么被消费，要么产生带文件、行号、引用链的诊断。后端通过能力声明拒绝不支持的器件，禁止回退到其他后端。
 4. **源位置贯穿到底**　IR 中每个器件、节点和探针都携带 `Origin`（原始语句 Span + 层次路径），运行期错误也能定位到网表行。
 5. **外部数据格式独立成库**　Touchstone、IBIS 解析与网表无关，可单独测试、单独 fuzz，后续也可单独发布。
@@ -19,12 +19,9 @@ flowchart LR
     B -->|"Deck: Vec of Stmt + Span"| C["sisim-elab<br/>参数/库/子电路展开"]
     T["sisim-touchstone"] --> C
     I["sisim-ibis"] --> C
-    C -->|"Vec of SimJob"| D{"Backend"}
-    D --> E["sisim-engine<br/>原生 MNA 求解"]
-    D --> F["sisim-ngspice<br/>参考后端适配"]
+    C -->|"Vec of SimJob"| E["sisim-engine<br/>原生 MNA 求解"]
     G["sisim-fit<br/>有理拟合/无源性"] --> E
     E --> H["sisim-wave<br/>WaveSink"]
-    F --> H
     H --> O["二进制 raw（默认）/ 内存 / CSV"]
 ```
 
@@ -50,11 +47,10 @@ SISim/
 │   ├── sisim-wave/            # 探针结果、WaveSink、二进制 raw 读写、CSV、波形比较
 │   ├── sisim-fit/             # Vector Fitting、因果/无源性、状态空间
 │   ├── sisim-engine/          # 原生求解器：MNA、器件、OP/TRAN
-│   ├── sisim-ngspice/         # ngspice-47 批处理适配（M1 与回归对照）
 │   ├── sisim/                 # 门面库：run_netlist() 公共 API
 │   ├── sisim-cli/             # 二进制 spice-si
 │   └── sisim-testkit/         # 仅测试用：用例运行器、解析解、黄金数据比较
-├── xtask/                     # cargo xtask：构建参考 ngspice、回归、更新黄金数据
+├── xtask/                     # cargo xtask：许可与分层检查、回归
 ├── cases/                     # 端到端用例（网表 + 期望描述）
 ├── compat/                    # 机器可读的 HSPICE 兼容清单
 ├── docs/                      # 需求、设计、计划
@@ -83,10 +79,8 @@ graph TD
     engine["sisim-engine"] --> ir
     engine --> fit
     engine --> linalg
-    ng["sisim-ngspice"] --> ir
     facade["sisim"] --> elab
     facade --> engine
-    facade --> ng
     cli["sisim-cli"] --> facade
 ```
 
@@ -97,8 +91,8 @@ graph TD
 | L0 基础 | source、wave、linalg | 任何 sisim crate（三者均完全独立） |
 | L1 格式 | expr、netlist、touchstone、ibis | ir、engine、后端 |
 | L2 契约 | ir | netlist、elab、任何后端 |
-| L3 变换 | elab、fit | engine、ngspice |
-| L4 后端 | engine、ngspice | netlist、elab，两个后端互不依赖 |
+| L3 变换 | elab、fit | engine |
+| L4 后端 | engine | netlist、elab |
 | L5 入口 | sisim、sisim-cli | — |
 
 ## 5. 各 Crate 职责与文件划分
@@ -298,7 +292,7 @@ src/
 ├── raw/
 │   ├── mod.rs       # RawVariable { index, name, kind(time/voltage/current) }
 │   ├── writer.rs    # RawSink：ASCII 头 + 小端 f64 点优先数据；预留定宽 No. Points 回填
-│   └── reader.rs    # 解析 binary/ascii raw，多 plot；用于回归与读取 ngspice 输出
+│   └── reader.rs    # 解析 binary/ascii raw，多 plot；用于回归和波形比较
 ├── csv.rs           # CsvSink（调试用，表头含逗号时加引号）
 ├── chunked.rs       # 分块写出/读取，块边界无重复无丢点
 ├── validate.rs      # 单调时间、有限值、列长一致、结束时刻检查
@@ -353,35 +347,23 @@ src/
 └── probe.rs         # 仅在接受步上计算探针并写入 WaveSink
 ```
 
-### 5.11 `sisim-ngspice` — 参考后端
-
-```text
-src/
-├── lib.rs           # NgspiceBackend: impl Backend
-├── capability.rs    # 只接受 R L C K V I E F G H T、子电路已展开的电路
-├── emit.rs          # IR → ngspice 网表（扁平化、节点名转义）
-├── pwl.rs           # LFSR/PAT → PWL，保留边沿时刻
-├── runner.rs        # 定位二进制（环境变量 / xtask 产物）、批处理执行、超时
-└── import.rs        # 用 sisim-wave::raw::reader 读取 ngspice 生成的 raw → WaveSink
-```
-
-### 5.12 `sisim` 门面与 `sisim-cli`
+### 5.11 `sisim` 门面与 `sisim-cli`
 
 ```text
 sisim/src/
-├── lib.rs           # run_netlist(path, RunConfig, &mut dyn SinkFactory)
-├── config.rs        # 后端选择、输出目录
+├── lib.rs           # run_netlist(path, &RunConfig)
+├── config.rs        # 求解器选择、输出目录
 └── report.rs        # 运行汇总：每个 SimJob 的状态与统计
 
 sisim-cli/src/
-├── main.rs          # spice-si <netlist> --backend rust|ngspice --out DIR [--format raw|csv]，默认 raw
+├── main.rs          # spice-si <netlist> [--solver klu|markowitz|dense] --out DIR [--format raw|csv]，默认 raw
 └── commands/
     ├── run.rs
     ├── check.rs     # 只解析+展开，输出诊断（用于兼容清单回归）
-    └── compare.rs   # 比较两份输出目录（双后端差分）
+    └── compare.rs   # 比较两份 RAW 文件
 ```
 
-### 5.13 测试支撑
+### 5.12 测试支撑
 
 ```text
 sisim-testkit/src/
@@ -479,7 +461,7 @@ pub trait Element {
 | Fuzz | `cargo-fuzz` | MIT/Apache | netlist/touchstone/ibis 解析器 |
 
 > [!IMPORTANT]
-> 线性代数全部自研，正确性靠三重对照保证：`markowitz`、`klu`、`dense` 互相比对（proptest 随机电路矩阵），再与参考 ngspice 分别在 Sparse 和 KLU 模式下的仿真结果比对。
+> 使用 `markowitz`、`klu`、`dense` 交叉验证线性方程的解，并以解析解和步长减半测试检验仿真波形。
 
 ## 9. 待确认决策
 

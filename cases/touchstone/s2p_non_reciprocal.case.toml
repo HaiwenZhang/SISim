@@ -16,5 +16,5 @@ expected = 0.1
 tol = 5e-3
 
 [[checks]]
-kind = "dual_backend"
+kind = "solver_equivalence"
 tol_v = 5e-3

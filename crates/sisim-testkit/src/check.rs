@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The SISim Authors
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 
-use sisim::{
-    BackendKind, NativeSolver, OutputFormat, RunConfig, run_netlist, run_netlist_to_memory,
-};
+use sisim::{NativeSolver, RunConfig, run_netlist, run_netlist_to_memory};
 use sisim_wave::{
     Waveforms, compare_waveforms, edge_crossing_time, interpolate_at, read_raw_file,
     validate_waveforms,
@@ -21,18 +17,6 @@ fn find_col<'a>(wave: &'a Waveforms, name: &str) -> Result<&'a [f64], String> {
         let avail: Vec<&str> = wave.columns.iter().map(|c| c.name.as_str()).collect();
         format!("probe '{name}' not found in waveform (available: {avail:?})")
     })
-}
-
-fn find_ngspice_bin(case_dir: &Path) -> Option<PathBuf> {
-    let mut dir = Some(case_dir);
-    while let Some(d) = dir {
-        let cand = d.join("target/ngspice-47/install/bin/ngspice");
-        if cand.is_file() {
-            return Some(cand);
-        }
-        dir = d.parent();
-    }
-    None
 }
 
 pub fn run_check(
@@ -190,21 +174,17 @@ pub fn run_check(
             }
             Ok(())
         }
-        CheckSpec::DualBackend { tol_v } => {
+        CheckSpec::SolverEquivalence { tol_v } => {
             let netlist_path = case_dir.join(&spec.netlist);
-            let (ng_plots, _) =
-                run_netlist_to_memory(&netlist_path, BackendKind::Ngspice, NativeSolver::Klu)
-                    .map_err(|(_, diags)| {
-                        format!("ngspice reference backend failed: {:?}", diags)
-                    })?;
-            let ng_wave = ng_plots
-                .first()
-                .ok_or("ngspice backend returned no waveform plots")?;
-            validate_waveforms(ng_wave, None).map_err(|e| format!("ngspice invalid wave: {e}"))?;
-            let report = compare_waveforms(ng_wave, wave)?;
+            let (plots, _) = run_netlist_to_memory(&netlist_path, NativeSolver::Markowitz)
+                .map_err(|(_, diags)| format!("Markowitz run failed: {diags:?}"))?;
+            let other = plots.first().ok_or("Markowitz run returned no plots")?;
+            validate_waveforms(other, None)
+                .map_err(|e| format!("invalid Markowitz waveform: {e}"))?;
+            let report = compare_waveforms(wave, other)?;
             if report.overall_max_abs_diff > *tol_v {
                 return Err(format!(
-                    "dual_backend max_abs_diff = {:.3e} V > tol {:.3e} V",
+                    "solver_equivalence max_abs_diff = {:.3e} V > tol {:.3e} V",
                     report.overall_max_abs_diff, tol_v
                 ));
             }
@@ -215,9 +195,8 @@ pub fn run_check(
             tol_v,
         } => {
             let fine_path = case_dir.join(fine_netlist);
-            let (fine_plots, _) =
-                run_netlist_to_memory(&fine_path, BackendKind::Rust, NativeSolver::Klu)
-                    .map_err(|(_, diags)| format!("fine netlist failed: {:?}", diags))?;
+            let (fine_plots, _) = run_netlist_to_memory(&fine_path, NativeSolver::Klu)
+                .map_err(|(_, diags)| format!("fine netlist failed: {:?}", diags))?;
             let fine_wave = fine_plots.first().ok_or("fine netlist returned no plots")?;
             let report = compare_waveforms(fine_wave, wave)?;
             if report.overall_max_abs_diff > *tol_v {
@@ -233,9 +212,8 @@ pub fn run_check(
             tol_v,
         } => {
             let other_path = case_dir.join(other_netlist);
-            let (other_plots, _) =
-                run_netlist_to_memory(&other_path, BackendKind::Rust, NativeSolver::Klu)
-                    .map_err(|(_, diags)| format!("other netlist failed: {:?}", diags))?;
+            let (other_plots, _) = run_netlist_to_memory(&other_path, NativeSolver::Klu)
+                .map_err(|(_, diags)| format!("other netlist failed: {:?}", diags))?;
             let other_wave = other_plots
                 .first()
                 .ok_or("other netlist returned no plots")?;
@@ -343,7 +321,7 @@ pub fn run_check(
             }
             Ok(())
         }
-        CheckSpec::NgspiceRawLoad => {
+        CheckSpec::RawRoundtrip => {
             use std::sync::atomic::{AtomicU64, Ordering};
             static RAW_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
             let run_id = RAW_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -354,93 +332,38 @@ pub fn run_check(
                 run_id
             ));
             let cfg = RunConfig {
-                backend: BackendKind::Rust,
-                solver: NativeSolver::Klu,
-                format: OutputFormat::Raw,
                 out_dir: Some(tmp_dir.clone()),
-                ngspice_bin: None,
                 threads: 1,
+                ..RunConfig::default()
             };
-            let out = run_netlist(&netlist_path, &cfg).map_err(|(_, d)| {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                format!("raw export run failed: {:?}", d)
-            })?;
-            let raw_path = out.output_files.first().ok_or_else(|| {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                "no raw file written".to_string()
-            })?;
-            let plots = read_raw_file(raw_path).map_err(|e| {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                format!("read_raw_file failed: {e}")
-            })?;
+            let result = run_netlist(&netlist_path, &cfg)
+                .map_err(|(_, d)| format!("raw export run failed: {d:?}"))
+                .and_then(|out| {
+                    let raw_path = out
+                        .output_files
+                        .iter()
+                        .find(|path| path.extension().is_some_and(|ext| ext == "raw"))
+                        .ok_or("no raw file written")?;
+                    read_raw_file(raw_path).map_err(|e| format!("read_raw_file failed: {e}"))
+                });
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let plots = result?;
             if plots.is_empty() {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
                 return Err("read_raw_file returned zero plots".into());
             }
-            for p in &plots {
-                if let Err(e) = validate_waveforms(&p.to_waveforms(), None) {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
-                    return Err(format!("round-tripped raw failed validation: {e}"));
+            for (i, plot) in plots.iter().enumerate() {
+                let decoded = plot.to_waveforms();
+                validate_waveforms(&decoded, None)
+                    .map_err(|e| format!("round-tripped raw failed validation: {e}"))?;
+                if i == 0
+                    && (decoded.columns != wave.columns
+                        || decoded.time != wave.time
+                        || decoded.data != wave.data)
+                {
+                    return Err("raw roundtrip changed probe columns, timestamps or values".into());
                 }
             }
-
-            if let Some(ng_bin) = find_ngspice_bin(case_dir) {
-                let mut child = Command::new(&ng_bin)
-                    .args(["-p", "-n"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| format!("failed to spawn ngspice: {e}"))?;
-                {
-                    let stdin = child.stdin.as_mut().ok_or("missing ngspice stdin")?;
-                    writeln!(stdin, "load {}", raw_path.display())
-                        .map_err(|e| format!("write to ngspice stdin failed: {e}"))?;
-                    writeln!(stdin, "display")
-                        .map_err(|e| format!("write to ngspice stdin failed: {e}"))?;
-                    writeln!(stdin, "quit")
-                        .map_err(|e| format!("write to ngspice stdin failed: {e}"))?;
-                }
-                let output = child
-                    .wait_with_output()
-                    .map_err(|e| format!("ngspice wait failed: {e}"))?;
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if !output.status.success()
-                    || !stdout.contains("done.")
-                    || stderr.contains("Error:")
-                {
-                    return Err(format!(
-                        "ngspice failed to load binary raw '{}': status={:?}\nstdout={stdout}\nstderr={stderr}",
-                        raw_path.display(),
-                        output.status
-                    ));
-                }
-            }
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             Ok(())
-        }
-        CheckSpec::BackendError { backend, code } => {
-            let netlist_path = case_dir.join(&spec.netlist);
-            let bk = match backend.as_str() {
-                "ngspice" => BackendKind::Ngspice,
-                _ => BackendKind::Rust,
-            };
-            match run_netlist_to_memory(&netlist_path, bk, NativeSolver::Klu) {
-                Ok(_) => Err(format!(
-                    "backend_error expected '{code}' on backend '{backend}', but simulation succeeded"
-                )),
-                Err((_, diags)) => {
-                    if diags.iter().any(|d| d.code.0 == code) {
-                        Ok(())
-                    } else {
-                        let got: Vec<&str> = diags.iter().map(|d| d.code.0).collect();
-                        Err(format!(
-                            "backend_error expected '{code}' on backend '{backend}', got codes {got:?}"
-                        ))
-                    }
-                }
-            }
         }
     }
 }

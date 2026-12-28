@@ -2,8 +2,7 @@
 // Copyright 2026 The SISim Authors
 
 use sisim::{
-    BackendKind, NativeSolver, RunConfig, check_netlist, run_netlist,
-    run_netlist_to_memory_with_threads,
+    NativeSolver, RunConfig, check_netlist, run_netlist, run_netlist_to_memory_with_threads,
 };
 use sisim_wave::{ColumnKind, Waveforms, validate_waveforms};
 use std::{fs, path::Path};
@@ -18,8 +17,7 @@ fn near(actual: f64, expected: f64) {
 fn simulate(id: &str, deck: &str) -> Waveforms {
     let path = std::env::temp_dir().join(format!("sisim_basic_{}_{id}.sp", std::process::id()));
     fs::write(&path, format!("* basic test\n{deck}\n.end\n")).unwrap();
-    let (mut waves, _) =
-        run_netlist_to_memory_with_threads(&path, BackendKind::Rust, NativeSolver::Klu, 1).unwrap();
+    let (mut waves, _) = run_netlist_to_memory_with_threads(&path, NativeSolver::Klu, 1).unwrap();
     fs::remove_file(path).unwrap();
     let w = waves.pop().unwrap();
     validate_waveforms(&w, None).unwrap();
@@ -173,8 +171,7 @@ fn ac_and_controlled_currents() {
 
 fn example(name: &str) -> Vec<Waveforms> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../cases/basic/{name}.sp"));
-    let (waves, _) =
-        run_netlist_to_memory_with_threads(&path, BackendKind::Rust, NativeSolver::Klu, 2).unwrap();
+    let (waves, _) = run_netlist_to_memory_with_threads(&path, NativeSolver::Klu, 2).unwrap();
     for w in &waves {
         validate_waveforms(w, None).unwrap();
     }
@@ -283,8 +280,7 @@ fn temperature_sweep_and_power() {
 fn wildcard_hierarchy_and_measured_power() {
     let path = std::env::temp_dir().join(format!("sisim_power_{}.sp", std::process::id()));
     fs::write(&path,"* hierarchical\n.subckt div in\nR1 in mid 1k\nR2 mid 0 1k\n.ends\nV1 rail 0 2\nX1 rail div\n.tran 1n 3n\n.probe tran v(*) i(X*.r*) p(X1.*2)\n.meas tran watts AVG p(V1)\n.end\n").unwrap();
-    let (waves, stats) =
-        run_netlist_to_memory_with_threads(&path, BackendKind::Rust, NativeSolver::Klu, 1).unwrap();
+    let (waves, stats) = run_netlist_to_memory_with_threads(&path, NativeSolver::Klu, 1).unwrap();
     fs::remove_file(path).unwrap();
     let w = &waves[0];
     near(w.column_by_name("v(x1.mid)").unwrap()[0], 1.);

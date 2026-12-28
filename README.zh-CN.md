@@ -8,7 +8,7 @@ SISim 是用 Rust 编写的信号完整性（SI）SPICE 仿真器。命令行工
 
 ## 运行第一次仿真
 
-准备好稳定版 Rust 和 Cargo，在仓库根目录执行以下命令。默认的 Rust 后端无需安装 ngspice。
+准备好稳定版 Rust 和 Cargo，在仓库根目录执行以下命令。所有仿真均使用原生 Rust 引擎。
 
 ```sh
 cargo build --release --locked -p sisim-cli
@@ -108,18 +108,18 @@ cargo build --release --locked -p sisim-cli
 | `run --out DIR --format raw\|csv` | 默认在 `out/` 下生成二进制 RAW 文件。 |
 | `run --solver klu\|markowitz\|dense` | 选择原生引擎的线性求解器，默认为 KLU。 |
 | `run --mt N` | 设为 `1` 时使用单线程。默认值 `0` 表示自动选择，最多 16 个线程。 |
-| `run --backend ngspice` | 调用外部 ngspice，可用 `--ngspice-bin PATH` 指定可执行文件路径。 |
 | `compare REF.raw ACTUAL.raw --tol 0.005` | 在相同时间点比较两份 RAW 波形，默认电压绝对误差容限为 5 mV。 |
 
 ## 开发与测试
 
 ```sh
+cargo build -p sisim-ami-worker
 cargo test --workspace
 cargo xtask check-policy
 cargo xtask regress
 ```
 
-每个回归用例都用 `.case.toml` 文件描述对应网表的检查项。运行 `cargo xtask regress --filter rc_step` 可单独执行 [RC 回归用例](cases/basic/rc_step.case.toml)。格式和静态检查命令见 [CI 工作流](.github/workflows/ci.yml)。
+每个回归用例都用 `.case.toml` 文件描述对应网表的检查项。[RC 回归用例](cases/basic/rc_step.case.toml) 会对比 KLU 和 Markowitz 两种求解器的波形，并检查读回 RAW 文件后探针列、时间戳和采样值是否保持一致。运行 `cargo xtask regress --filter rc_step` 可单独执行该用例。格式和静态检查命令见 [CI 工作流](.github/workflows/ci.yml)。
 
 ## 许可证
 

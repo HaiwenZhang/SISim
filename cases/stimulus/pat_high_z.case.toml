@@ -1,5 +1,5 @@
 netlist = "pat_high_z.sp"
-description = "PAT High-Z ('Z') enters open-circuit (RC relaxes to 0.5V) and errors E0504 on ngspice"
+description = "PAT High-Z ('Z') enters open-circuit (RC relaxes to 0.5V)"
 
 [[checks]]
 kind = "at_time"
@@ -21,8 +21,3 @@ probe = "v(drv)"
 t = 5.0e-9
 expected = 0.0
 tol = 1e-3
-
-[[checks]]
-kind = "backend_error"
-backend = "ngspice"
-code = "E0504"

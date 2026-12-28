@@ -14,7 +14,6 @@ members = [
     "crates/sisim-elab",
     "crates/sisim-fit",
     "crates/sisim-engine",
-    "crates/sisim-ngspice",
     "crates/sisim",
     "crates/sisim-cli",
     "crates/sisim-testkit",
@@ -45,7 +44,6 @@ sisim-ir = { path = "crates/sisim-ir" }
 sisim-elab = { path = "crates/sisim-elab" }
 sisim-fit = { path = "crates/sisim-fit" }
 sisim-engine = { path = "crates/sisim-engine" }
-sisim-ngspice = { path = "crates/sisim-ngspice" }
 sisim = { path = "crates/sisim" }
 sisim-testkit = { path = "crates/sisim-testkit" }
 
@@ -55,5 +53,4 @@ libloading = "0.8"
 rayon = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 toml = "1"

@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use sisim_engine::{NativeBackend, SolverKind};
 use sisim_ir::{Backend, MeasureDomain, RunStats, SimJob};
-use sisim_ngspice::NgspiceBackend;
 use sisim_source::{Diagnostic, SourceMap};
 use sisim_wave::{
     CsvSink, MeasureRecord, MemorySink, RawSink, WaveSink, Waveforms, format_mt0,
@@ -25,12 +24,6 @@ pub use sisim_engine::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendKind {
-    Rust,
-    Ngspice,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     Raw,
     Csv,
@@ -38,11 +31,9 @@ pub enum OutputFormat {
 
 #[derive(Debug, Clone)]
 pub struct RunConfig {
-    pub backend: BackendKind,
     pub solver: SolverKind,
     pub format: OutputFormat,
     pub out_dir: Option<PathBuf>,
-    pub ngspice_bin: Option<PathBuf>,
     /// Number of worker threads (`0` = auto up to 16, `1` = single-threaded).
     pub threads: usize,
 }
@@ -50,11 +41,9 @@ pub struct RunConfig {
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
-            backend: BackendKind::Rust,
             solver: SolverKind::Klu,
             format: OutputFormat::Raw,
             out_dir: None,
-            ngspice_bin: None,
             threads: 0,
         }
     }
@@ -106,10 +95,9 @@ pub fn check_netlist(path: &Path) -> Result<CheckOutput, (SourceMap, Vec<Diagnos
 #[allow(clippy::type_complexity)]
 pub fn run_netlist_to_memory(
     path: &Path,
-    backend_kind: BackendKind,
     solver: SolverKind,
 ) -> Result<(Vec<Waveforms>, Vec<RunStats>), (SourceMap, Vec<Diagnostic>)> {
-    run_netlist_to_memory_with_threads(path, backend_kind, solver, 0)
+    run_netlist_to_memory_with_threads(path, solver, 0)
 }
 
 fn add_fourier_report(job: &SimJob, wf: Option<&Waveforms>, st: &mut RunStats) {
@@ -129,16 +117,12 @@ type JobMemResult = Result<(Vec<Waveforms>, RunStats), Vec<Diagnostic>>;
 #[allow(clippy::type_complexity)]
 pub fn run_netlist_to_memory_with_threads(
     path: &Path,
-    backend_kind: BackendKind,
     solver: SolverKind,
     threads: usize,
 ) -> Result<(Vec<Waveforms>, Vec<RunStats>), (SourceMap, Vec<Diagnostic>)> {
     install_pool(threads, || {
         let checked = check_netlist(path)?;
-        let backend: Box<dyn Backend> = match backend_kind {
-            BackendKind::Rust => Box::new(NativeBackend::with_threads(solver, threads)),
-            BackendKind::Ngspice => Box::new(NgspiceBackend::new()),
-        };
+        let backend = NativeBackend::with_threads(solver, threads);
 
         if checked.jobs.len() > 1 && par_enabled() {
             let results: Vec<JobMemResult> = checked
@@ -197,14 +181,7 @@ pub fn run_netlist(
 ) -> Result<RunOutput, (SourceMap, Vec<Diagnostic>)> {
     install_pool(config.threads, || {
         let checked = check_netlist(path)?;
-        let backend: Box<dyn Backend> = match config.backend {
-            BackendKind::Rust => {
-                Box::new(NativeBackend::with_threads(config.solver, config.threads))
-            }
-            BackendKind::Ngspice => Box::new(NgspiceBackend {
-                binary_override: config.ngspice_bin.clone(),
-            }),
-        };
+        let backend = NativeBackend::with_threads(config.solver, config.threads);
 
         // Pre-check all jobs before creating output files
         for job in &checked.jobs {
@@ -545,15 +522,10 @@ pub fn run_netlist(
 /// Run a single job directly into any caller-provided `WaveSink`.
 pub fn run_job_with_sink(
     job: &SimJob,
-    backend_kind: BackendKind,
     solver: SolverKind,
     sink: &mut dyn WaveSink,
 ) -> Result<RunStats, Vec<Diagnostic>> {
-    let backend: Box<dyn Backend> = match backend_kind {
-        BackendKind::Rust => Box::new(NativeBackend::new(solver)),
-        BackendKind::Ngspice => Box::new(NgspiceBackend::new()),
-    };
-    backend.run(job, sink)
+    NativeBackend::new(solver).run(job, sink)
 }
 
 /// Assess IEEE 370-2020 passivity, reciprocity, and causality quality metrics on a Touchstone file.
@@ -666,10 +638,10 @@ mod tests {
         fs::write(&deck_path, &deck).unwrap();
 
         let (plots_1, stats_1) =
-            run_netlist_to_memory_with_threads(&deck_path, BackendKind::Rust, NativeSolver::Klu, 1)
+            run_netlist_to_memory_with_threads(&deck_path, NativeSolver::Klu, 1)
                 .expect("serial run should succeed");
         let (plots_4, stats_4) =
-            run_netlist_to_memory_with_threads(&deck_path, BackendKind::Rust, NativeSolver::Klu, 4)
+            run_netlist_to_memory_with_threads(&deck_path, NativeSolver::Klu, 4)
                 .expect("parallel run should succeed");
 
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -698,9 +670,7 @@ mod tests {
     fn clock_jitter_and_slew() {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cases/stimulus/clock_jitter.sp");
-        let (_, stats) =
-            run_netlist_to_memory_with_threads(&path, BackendKind::Rust, NativeSolver::Klu, 1)
-                .unwrap();
+        let (_, stats) = run_netlist_to_memory_with_threads(&path, NativeSolver::Klu, 1).unwrap();
         let results = &stats[0].measures;
         // The first crossing fixes the phase. The remaining offsets from
         // a 220 MHz clock are -6/11, -1/11 and -7/11 ns.
@@ -742,9 +712,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let (_, stats) =
-            run_netlist_to_memory_with_threads(&path, BackendKind::Rust, NativeSolver::Klu, 1)
-                .unwrap();
+        let (_, stats) = run_netlist_to_memory_with_threads(&path, NativeSolver::Klu, 1).unwrap();
         let r = &stats[0].measures;
         assert_eq!(r.len(), 5);
         assert!((r[0].value.unwrap() - 1.5e-9).abs() < 1e-18);

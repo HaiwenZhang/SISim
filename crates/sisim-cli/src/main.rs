@@ -6,16 +6,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sisim::{
-    BackendKind, NativeSolver, OutputFormat, RunConfig, assess_touchstone_quality, check_ami_model,
+    NativeSolver, OutputFormat, RunConfig, assess_touchstone_quality, check_ami_model,
     check_netlist, convert_touchstone_to_spice_with_threads, resolve_num_threads, run_netlist,
 };
 use sisim_wave::{compare_waveforms, read_raw_file};
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliBackend {
-    Rust,
-    Ngspice,
-}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliFormat {
@@ -44,10 +38,6 @@ struct Cli {
     /// Top-level HSPICE netlist (shorthand for `spice-si run <netlist> ...`).
     netlist: Option<PathBuf>,
 
-    /// Simulation backend.
-    #[arg(long, value_enum, default_value_t = CliBackend::Rust)]
-    backend: CliBackend,
-
     /// Output directory.
     #[arg(long, default_value = "out")]
     out: PathBuf,
@@ -60,10 +50,6 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = CliSolver::Klu)]
     solver: CliSolver,
 
-    /// Optional explicit path to reference ngspice binary.
-    #[arg(long)]
-    ngspice_bin: Option<PathBuf>,
-
     /// Worker threads for parallel simulation (`0` = auto up to 16, `1` = single-threaded).
     #[arg(long = "mt", visible_alias = "threads", default_value_t = 0)]
     mt: usize,
@@ -74,16 +60,12 @@ enum Command {
     /// Run a simulation netlist.
     Run {
         netlist: PathBuf,
-        #[arg(long, value_enum, default_value_t = CliBackend::Rust)]
-        backend: CliBackend,
         #[arg(long, default_value = "out")]
         out: PathBuf,
         #[arg(long, value_enum, default_value_t = CliFormat::Raw)]
         format: CliFormat,
         #[arg(long, value_enum, default_value_t = CliSolver::Klu)]
         solver: CliSolver,
-        #[arg(long)]
-        ngspice_bin: Option<PathBuf>,
         /// Worker threads for parallel simulation (`0` = auto up to 16, `1` = single-threaded).
         #[arg(long = "mt", visible_alias = "threads", default_value_t = 0)]
         mt: usize,
@@ -142,13 +124,6 @@ enum Command {
         #[arg(long = "mt", visible_alias = "threads", default_value_t = 0)]
         mt: usize,
     },
-}
-
-fn to_backend(b: CliBackend) -> BackendKind {
-    match b {
-        CliBackend::Rust => BackendKind::Rust,
-        CliBackend::Ngspice => BackendKind::Ngspice,
-    }
 }
 
 fn to_format(f: CliFormat) -> OutputFormat {
@@ -329,24 +304,14 @@ fn main() -> ExitCode {
         },
         Some(Command::Run {
             netlist,
-            backend,
             out,
             format,
             solver,
-            ngspice_bin,
             mt,
-        }) => do_run(netlist, backend, out, format, solver, ngspice_bin, mt),
+        }) => do_run(netlist, out, format, solver, mt),
         None => {
             if let Some(netlist) = cli.netlist {
-                do_run(
-                    netlist,
-                    cli.backend,
-                    cli.out,
-                    cli.format,
-                    cli.solver,
-                    cli.ngspice_bin,
-                    cli.mt,
-                )
+                do_run(netlist, cli.out, cli.format, cli.solver, cli.mt)
             } else {
                 eprintln!("Usage: spice-si <netlist> [OPTIONS] or spice-si <run|check|compare>");
                 ExitCode::FAILURE
@@ -357,20 +322,16 @@ fn main() -> ExitCode {
 
 fn do_run(
     netlist: PathBuf,
-    backend: CliBackend,
     out: PathBuf,
     format: CliFormat,
     solver: CliSolver,
-    ngspice_bin: Option<PathBuf>,
     mt: usize,
 ) -> ExitCode {
     let eff_threads = resolve_num_threads(mt);
     let cfg = RunConfig {
-        backend: to_backend(backend),
         solver: to_solver(solver),
         format: to_format(format),
         out_dir: Some(out),
-        ngspice_bin,
         threads: mt,
     };
     match run_netlist(&netlist, &cfg) {

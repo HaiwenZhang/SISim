@@ -56,17 +56,14 @@ pub const E_IBIS_TERMINALS: DiagCode = DiagCode("E0413");
 pub const E_IBIS_MISSING_TABLE: DiagCode = DiagCode("E0414");
 
 // Capability errors
-pub const E_CAP_UNSUPPORTED: DiagCode = DiagCode("E0501");
 pub const E_CAP_STATEYE: DiagCode = DiagCode("E0502");
 pub const E_CAP_AMI: DiagCode = DiagCode("E0503");
-pub const E_CAP_PAT_HIGHZ: DiagCode = DiagCode("E0504");
 
 // Runtime / solver errors
 pub const E_SINGULAR_MATRIX: DiagCode = DiagCode("E0601");
 pub const E_DC_NO_CONVERGENCE: DiagCode = DiagCode("E0602");
 pub const E_TRAN_NO_CONVERGENCE: DiagCode = DiagCode("E0603");
 pub const E_NON_FINITE: DiagCode = DiagCode("E0604");
-pub const E_NGSPICE_FAILED: DiagCode = DiagCode("E0605");
 pub const E_FIT_FAILED: DiagCode = DiagCode("E0606");
 
 // Warnings

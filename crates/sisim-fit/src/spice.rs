@@ -17,7 +17,7 @@ use crate::vector_fit::{Pole, RationalModel};
 ///
 /// Uses a frequency-normalized state-space realization (`C_x = 1 / |p|`, `R ~ O(1 Ohm)`)
 /// so all internal state node voltages stay `O(1 V)` for crisp SPICE `vntol` conditioning,
-/// compatible with `spice-si`, `ngspice`, HSPICE, and LTspice.
+/// compatible with `spice-si`, HSPICE, and LTspice.
 ///
 /// - When `create_reference_pins == false`: subcircuit pins are `p1 p2 ... pN` with internal reference `0`.
 /// - When `create_reference_pins == true`: subcircuit pins are `p1 p1_ref p2 p2_ref ... pN pN_ref`.

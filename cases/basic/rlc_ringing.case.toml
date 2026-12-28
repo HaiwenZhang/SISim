@@ -1,5 +1,5 @@
 netlist = "rlc_ringing.sp"
-description = "Underdamped RLC ringing vs exact closed-form & ngspice"
+description = "Underdamped RLC ringing vs exact closed-form and solver comparison"
 
 [[checks]]
 kind = "analytic_rlc_step"
@@ -13,5 +13,5 @@ tr = 1e-11
 tol = 3e-3
 
 [[checks]]
-kind = "dual_backend"
+kind = "solver_equivalence"
 tol_v = 2e-3

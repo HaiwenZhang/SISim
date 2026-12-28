@@ -10,7 +10,7 @@ use crate::sink::WaveSink;
 
 const POINTS_FIELD_WIDTH: usize = 20;
 
-/// Streaming SPICE3 / ngspice-47 compatible binary raw file writer.
+/// Streaming SPICE3-compatible binary raw file writer.
 ///
 /// Supports multiple concatenated plots (e.g. `.ALTER` or parameter sweeps).
 /// Reserves a fixed-width `No. Points:` field in each plot header and seeks back
