@@ -1175,7 +1175,7 @@ fn parse_element(
     diags: &mut Vec<Diagnostic>,
 ) -> Option<ElementCard> {
     let first = name.chars().next()?.to_ascii_uppercase();
-    if matches!(first, 'E' | 'F' | 'G' | 'H') && args.len() >= 3 {
+    if matches!(first, 'E'..='H') && args.len() >= 3 {
         let special = match &args[2] {
             Field::KeyVal { key, .. } => {
                 matches!(key.as_str(), "value" | "vol" | "cur" | "v" | "i" | "table")
